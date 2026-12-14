@@ -178,7 +178,7 @@ fn page_mymods(ui: &crate::MainWindow, window: &Rc<MinimalSoftwareWindow>) {
         ],
         "mymods",
     );
-    ui.set_local_title("MY MODS".into());
+    ui.set_local_title("My Mods".into());
     let sample: Vec<crate::LocalRow> = (0..6)
         .map(|i| crate::LocalRow {
             name: format!("SomeMod{i}.dll").into(),
@@ -192,12 +192,8 @@ fn page_mymods(ui: &crate::MainWindow, window: &Rc<MinimalSoftwareWindow>) {
             },
         })
         .collect();
-    ui.set_local_active_rows(model(
-        sample.iter().filter(|r| r.enabled).cloned().collect(),
-    ));
-    ui.set_local_inactive_rows(model(
-        sample.iter().filter(|r| !r.enabled).cloned().collect(),
-    ));
+    ui.set_local_total(sample.len() as i32);
+    ui.set_local_rows(model(sample));
     ui.set_local_status("3 active, 3 disabled".into());
     shot(ui, window, "01-mymods");
 }
@@ -322,6 +318,7 @@ fn page_browse(ui: &crate::MainWindow, window: &Rc<MinimalSoftwareWindow>) {
             .map(|i| BrowseRow {
                 id: format!("{i}").into(),
                 title: format!("Workshop Item {i} With A Reasonably Long Title").into(),
+                checked: i == 1 || i == 3,
                 score: "4.5 / 5".into(),
                 thumb: if i == 0 {
                     sample_thumb()
@@ -331,6 +328,7 @@ fn page_browse(ui: &crate::MainWindow, window: &Rc<MinimalSoftwareWindow>) {
             })
             .collect(),
     ));
+    ui.set_br_selection_count(2);
     ui.set_br_has_detail(true);
     ui.set_br_d_title("Workshop Item 0 With A Reasonably Long Title".into());
     ui.set_br_d_meta("by SomeAuthor · 4.5 / 5 · 123456 bytes".into());
@@ -475,6 +473,280 @@ fn screenshots() {
     ui.set_show_workspace_modal(true);
     shot(&ui, &window, "11-workspace-modal");
     ui.set_show_workspace_modal(false);
+    ui.set_current_page("mymods".into());
+    ui.set_game_error("Die Spielinstallation wurde nicht gefunden. Prüfe den Spielordner in den Einstellungen oder installiere das Spiel über Steam.".into());
+    shot(&ui, &window, "12-game-error");
+    ui.set_game_error(
+        "Das Spiel hat die Schutzfunktionen der Runtime für diesen Start nicht bestätigt.".into(),
+    );
+    ui.set_game_error_runtime(true);
+    shot(&ui, &window, "13-runtime-launch-error");
+    ui.set_show_runtime_setup(true);
+    ui.set_runtime_target("/home/example/Steam/steamapps/common/Data Center".into());
+    ui.set_runtime_current(
+        "MelonLoader erkannt; die Version konnte nicht ermittelt werden.".into(),
+    );
+    ui.set_runtime_deployment("Runtime-Deskriptor und referenzierte Dateien wurden geprüft. Das Spiel bestätigt die Schutzfunktionen bei jedem Start mit Mods.".into());
+    ui.set_runtime_check_available(true);
+    ui.set_runtime_status(
+        "Prüfe ein Runtime-Paket, um die Dateien vor der Installation anzusehen.".into(),
+    );
+    shot(&ui, &window, "14-runtime-setup");
+}
+
+#[test]
+fn applying_modpack_keeps_ui_responsive_and_guards_launch() {
+    use greg_core::models::{CollectionKind, ModCollectionEntry};
+    let _window = headless_window();
+    let ui = crate::MainWindow::new().unwrap();
+    let state = test_state(&ui);
+    let path = {
+        let mut guard = state.lock().unwrap();
+        guard.lang = "en".into();
+        let mods = guard.workspace.game_modding_dir().join("Mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let path = mods.join("Example.dll");
+        std::fs::write(&path, b"example").unwrap();
+        let pack = guard.pack_service.create(CollectionKind::Pack, "Example", "");
+        guard.pack_service.add_item(&pack, ModCollectionEntry {
+            local_path: Some(path.to_string_lossy().into_owned()),
+            title: "Example".into(),
+            enabled: false,
+            ..Default::default()
+        });
+        guard.selected_pack = Some(pack);
+        path
+    };
+    crate::actions::packs_apply(&state, 0);
+    assert!(state.lock().unwrap().pack_apply_job.is_some());
+    crate::actions::start_game(&state, "mods");
+    assert!(ui.get_game_error().contains("modpack"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut guard = state.lock().unwrap();
+        crate::actions::tick(&mut guard);
+        if guard.pack_apply_job.is_none() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "modpack application timed out");
+        drop(guard);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(path.with_file_name("Example.dll.disabled").is_file());
+    assert!(ui.get_pack_status().contains("disabled 1"));
+}
+
+#[test]
+fn workshop_subscription_worker_preserves_state_on_failure() {
+    let _window = headless_window();
+    let ui = crate::MainWindow::new().unwrap();
+    let state = test_state(&ui);
+    {
+        let mut guard = state.lock().unwrap();
+        guard.browse_detail_id = Some(42);
+    }
+    ui.set_br_d_subscribed(true);
+    crate::actions::browse_subscribe_toggle(&state);
+    assert!(ui.get_br_busy());
+    assert!(ui.get_br_subscription_pending());
+    assert_eq!(state.lock().unwrap().browse_subscription_pending, Some(false));
+    crate::actions::browse_cancel(&state);
+    crate::actions::start_game(&state, "mods");
+    assert!(ui.get_game_error().contains("Steam"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ui.get_br_busy() {
+        assert!(std::time::Instant::now() < deadline, "subscription timed out");
+        crate::actions::tick(&mut state.lock().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(ui.get_br_d_subscribed());
+    assert!(!ui.get_br_subscription_pending());
+    assert!(state.lock().unwrap().browse_subscription_pending.is_none());
+    assert!(!ui.get_br_status().is_empty());
+}
+
+#[test]
+fn runtime_setup_requires_preview_and_reports_installation_result() {
+    let _window = headless_window();
+    let ui = crate::MainWindow::new().expect("window");
+    let state = test_state(&ui);
+    let fixture_root = state.lock().unwrap().workspace.root().to_path_buf();
+    let game = fixture_root.join("TestGame");
+    let workspace = fixture_root.join("Manager");
+    std::fs::write(game.join("Data Center.exe"), []).unwrap();
+    std::fs::create_dir(&workspace).unwrap();
+    for file in [
+        "MelonLoader/net6/MelonLoader.dll",
+        "Mods/gregCore.dll",
+        "Plugins/gregPlugin.Companion.dll",
+        "UserData/gregModmanager/runtime-v1.json",
+    ] {
+        let path = game.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, []).unwrap();
+    }
+    let empty_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let descriptor = serde_json::json!({
+        "schemaVersion": 1,
+        "corePath": "Mods/gregCore.dll",
+        "coreSha256": empty_sha256,
+        "companionPath": "Plugins/gregPlugin.Companion.dll",
+        "companionSha256": empty_sha256,
+        "loaderPath": "MelonLoader/net6/MelonLoader.dll",
+        "loaderSha256": empty_sha256,
+        "startupHook": true,
+    });
+    std::fs::write(
+        game.join("UserData/gregModmanager/runtime-v1.json"),
+        serde_json::to_vec(&descriptor).unwrap(),
+    )
+    .unwrap();
+    {
+        let mut guard = state.lock().unwrap();
+        guard.workspace = greg_platform::workspace::Workspace::resolve(workspace.to_str(), None);
+        guard.lang = "de".into();
+        guard.settings_lang_index = ui.get_se_lang();
+    }
+    crate::wire(&ui, &state);
+    ui.invoke_runtime_open();
+    assert!(ui.get_show_runtime_setup());
+    assert!(!ui.get_runtime_install_enabled());
+    assert_eq!(ui.get_runtime_target().as_str(), game.to_string_lossy());
+    assert!(ui.get_runtime_deployment().contains("lokal geprüft"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ui.get_runtime_deployment().contains("lokal geprüft") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "runtime check timed out"
+        );
+        crate::actions::tick(&mut state.lock().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(ui.get_runtime_current().contains("MelonLoader erkannt"));
+    assert!(ui.get_runtime_deployment().contains("Schutzfunktionen"));
+    assert!(!ui.get_runtime_preview_ready());
+    ui.invoke_runtime_install();
+    assert!(!ui.get_runtime_install_enabled());
+    assert!(ui.get_runtime_status().contains("vor der Installation"));
+    {
+        let mut guard = state.lock().unwrap();
+        guard.runtime_check_inflight = true;
+    }
+    ui.invoke_runtime_close();
+    assert!(!ui.get_show_runtime_setup());
+    ui.invoke_runtime_open();
+    assert!(ui.get_runtime_busy());
+    {
+        let mut guard = state.lock().unwrap();
+        let previous = guard.runtime_preview_generation.wrapping_sub(1);
+        guard
+            .events_tx
+            .send(crate::state::UiEvent::RuntimePreview {
+                generation: previous,
+                game_root: game,
+                result: Err(("Runtime_CheckFailed", "old result".into())),
+            })
+            .unwrap();
+        crate::actions::tick(&mut guard);
+    }
+    assert!(!ui.get_runtime_busy());
+    assert!(!ui.get_runtime_preview_ready());
+    ui.set_runtime_busy(true);
+    ui.invoke_runtime_close();
+    assert!(ui.get_show_runtime_setup());
+    {
+        let mut guard = state.lock().unwrap();
+        guard
+            .events_tx
+            .send(crate::state::UiEvent::RuntimeInstalled(Ok(
+                fixture_root.join("retained-backup"),
+            )))
+            .unwrap();
+        crate::actions::tick(&mut guard);
+    }
+    assert!(!ui.get_runtime_busy());
+    assert!(ui.get_runtime_status().contains("retained-backup"));
+    drop(ui);
+    drop(state);
+    std::fs::remove_dir_all(fixture_root).expect("remove isolated fixture");
+}
+
+#[test]
+#[ignore = "requires a locally built runtime bundle and its SHA-256"]
+fn runtime_dialog_installs_real_bundle() {
+    let archive = std::env::var_os("GREG_TEST_RUNTIME_BUNDLE").expect("runtime bundle");
+    let digest = std::env::var("GREG_TEST_RUNTIME_SHA256").expect("bundle digest");
+    let _window = headless_window();
+    let ui = crate::MainWindow::new().expect("window");
+    let state = test_state(&ui);
+    let root = state.lock().unwrap().workspace.root().to_path_buf();
+    let game = root.join("TestGame");
+    std::fs::write(game.join("Data Center.exe"), []).unwrap();
+    std::fs::write(game.join("version.dll"), b"previous bootstrap").unwrap();
+    crate::wire(&ui, &state);
+    ui.invoke_runtime_open();
+
+    let bundle = greg_loader::runtime_bundle::VerifiedRuntimeBundle::open_local(
+        std::path::Path::new(&archive),
+        &digest,
+        "0.7.3",
+    )
+    .unwrap();
+    let files = bundle.manifest().files.clone();
+    let plan = greg_loader::runtime_install::RuntimeInstallPlan::prepare(bundle, &game).unwrap();
+    let descriptor = plan.descriptor().to_vec();
+    if std::env::var_os("GREG_RUNTIME_MIRROR_URL").is_some() {
+        ui.invoke_runtime_check();
+        assert!(ui.get_runtime_busy());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while ui.get_runtime_busy() {
+            assert!(std::time::Instant::now() < deadline, "mirror download timed out");
+            crate::actions::tick(&mut state.lock().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    } else {
+        let mut guard = state.lock().unwrap();
+        guard
+            .events_tx
+            .send(crate::state::UiEvent::RuntimePreview {
+                generation: guard.runtime_preview_generation,
+                game_root: game.clone(),
+                result: Ok(plan),
+            })
+            .unwrap();
+        crate::actions::tick(&mut guard);
+    }
+    assert!(ui.get_runtime_install_enabled(), "{}", ui.get_runtime_status());
+    ui.invoke_runtime_install();
+    assert!(ui.get_runtime_busy(), "{}", ui.get_runtime_status());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while ui.get_runtime_busy() {
+        assert!(std::time::Instant::now() < deadline, "installation timed out");
+        crate::actions::tick(&mut state.lock().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let backup = std::fs::read_dir(&game)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".greg-runtime-backup-"))
+        .expect("retained backup");
+    assert!(ui.get_runtime_status().contains(backup.to_str().unwrap()));
+    assert_eq!(
+        std::fs::read(backup.join("previous/version.dll")).unwrap(),
+        b"previous bootstrap"
+    );
+    assert_eq!(
+        std::fs::read(game.join("UserData/gregModmanager/runtime-v1.json")).unwrap(),
+        descriptor
+    );
+    assert!(files.iter().all(|file| game.join(&file.path).is_file()));
+    let manager = root.join("Manager");
+    std::fs::create_dir(&manager).unwrap();
+    greg_loader::managed_runtime::validate_managed_runtime(&game, &manager).unwrap();
+    eprintln!("Verified desktop installation of {} runtime files", files.len());
+    drop(ui);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Regression test for the upload freeze: project sync-state hashing must
@@ -709,13 +981,13 @@ fn local_toggle_and_remove_work_even_with_filter() {
         guard.ui().set_local_search("BETA".into());
         crate::actions::local_filter_changed(&mut guard);
         assert_eq!(guard.local_scan_generation, generation);
-        assert_eq!(guard.ui().get_local_active_rows().row_count(), 1);
+        assert_eq!(guard.ui().get_local_rows().row_count(), 1);
     }
     std::fs::write(mods_dir.join("Beta.dll"), b"beta").expect("restore beta");
 
     // Only Beta.dll matches the filter, but its `row.index` is 1 in `local_entries`.
     let beta_idx = {
-        let rows = ui.get_local_active_rows();
+        let rows = ui.get_local_rows();
         assert_eq!(rows.row_count(), 1);
         let row = rows.row_data(0).expect("beta row");
         assert_eq!(row.name.as_str(), "Beta.dll");
@@ -729,12 +1001,21 @@ fn local_toggle_and_remove_work_even_with_filter() {
         "Beta.dll should be renamed to Beta.dll.disabled"
     );
     wait_for_local_scan(&state);
-    assert_eq!(ui.get_local_active_rows().row_count(), 0);
-    assert_eq!(ui.get_local_inactive_rows().row_count(), 1);
+    {
+        let mut guard = state.lock().expect("state");
+        ui.set_local_status_filter(1);
+        crate::actions::local_filter_changed(&mut guard);
+        assert_eq!(ui.get_local_rows().row_count(), 0);
+        assert_eq!(ui.get_local_total(), 2);
+        ui.set_local_status_filter(2);
+        ui.set_local_search("MODS".into());
+        crate::actions::local_filter_changed(&mut guard);
+        assert_eq!(ui.get_local_rows().row_count(), 1);
+    }
 
     // Remove Beta.dll.disabled via `local_remove` + `confirm_yes`.
     let disabled_idx = ui
-        .get_local_inactive_rows()
+        .get_local_rows()
         .row_data(0)
         .expect("disabled beta")
         .index;
@@ -921,6 +1202,57 @@ fn myplugins_browse_modal_populates_and_selects_plugins() {
         .prefs
         .set_string("GameRootPath", &old_root);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn workshop_selection_survives_page_changes_and_reviews_exact_ids() {
+    let _window = headless_window();
+    let ui = crate::MainWindow::new().expect("window");
+    let state = test_state(&ui);
+    let fixture_root = state.lock().unwrap().workspace.root().to_path_buf();
+    crate::wire(&ui, &state);
+    for (id, title) in [(11u64, "First mod"), (22u64, "Second mod")] {
+        state.lock().unwrap().browse_items = vec![(id, title.into())];
+        ui.set_br_items(model(vec![crate::BrowseRow {
+            id: id.to_string().into(),
+            title: title.into(),
+            ..Default::default()
+        }]));
+        ui.invoke_br_toggle_selection(id.to_string().into());
+        assert!(ui.get_br_items().row_data(0).unwrap().checked);
+    }
+    ui.invoke_br_review_selected();
+    assert!(ui.get_show_managed_install_modal());
+    assert_eq!(ui.get_br_selection_count(), 2);
+    assert_eq!(
+        ui.get_managed_install_items().iter().collect::<Vec<_>>(),
+        vec!["First mod · #11", "Second mod · #22"]
+    );
+    ui.set_show_managed_install_modal(false);
+    ui.invoke_br_review_row("22".into());
+    assert_eq!(
+        ui.get_managed_install_items().iter().collect::<Vec<_>>(),
+        vec!["Second mod · #22"]
+    );
+    ui.set_show_managed_install_modal(false);
+    state.lock().unwrap().browse_detail_id = Some(33);
+    ui.set_br_d_title("Detail mod".into());
+    ui.invoke_br_review_install();
+    assert_eq!(
+        ui.get_managed_install_items().iter().collect::<Vec<_>>(),
+        vec!["Detail mod · #33"]
+    );
+    ui.set_show_managed_install_modal(false);
+    ui.invoke_br_clear_selection();
+    assert_eq!(ui.get_br_selection_count(), 0);
+    assert!(!ui.get_br_items().row_data(0).unwrap().checked);
+    assert!(ui.get_nav_items().iter().any(|row| row.id == "browse"));
+    ui.invoke_nav_clicked("browse".into());
+    assert_eq!(ui.get_current_icon().as_str(), "workshop");
+    assert_eq!(ui.get_current_page().as_str(), "browse");
+    drop(ui);
+    drop(state);
+    std::fs::remove_dir_all(fixture_root).expect("remove isolated fixture");
 }
 
 #[test]

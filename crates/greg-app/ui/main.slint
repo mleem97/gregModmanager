@@ -73,6 +73,20 @@ export component MainWindow inherits Window {
     in-out property <bool> show-new-modal: false;
     in-out property <bool> game-running: false;
     in-out property <string> game-text: "Game: stopped";
+    in-out property <string> game-error: "";
+    in-out property <bool> game-error-runtime: false;
+    in-out property <bool> show-runtime-setup: false;
+    in-out property <bool> runtime-busy: false;
+    in-out property <bool> runtime-check-available: false;
+    in-out property <bool> runtime-preview-ready: false;
+    in-out property <bool> runtime-install-enabled: false;
+    in-out property <int> runtime-loader-index: 0;
+    in-out property <int> runtime-framework-index: 4;
+    in-out property <string> runtime-current: "";
+    in-out property <string> runtime-target: "";
+    in-out property <string> runtime-deployment: "";
+    in-out property <string> runtime-status: "";
+    in-out property <string> runtime-changes: "";
     in-out property <bool> profile-visible: false;
     in-out property <string> profile-name: "";
     in-out property <string> profile-hint: "";
@@ -127,6 +141,9 @@ export component MainWindow inherits Window {
     in-out property <int> br-total;
     in-out property <[BrowseRow]> br-items;
     in-out property <string> br-selected;
+    in property <int> br-selection-count;
+    in property <[string]> br-install-results;
+    in property <int> br-installed-items;
     in-out property <bool> br-has-detail;
     in-out property <string> br-d-title;
     in-out property <string> br-d-author;
@@ -139,6 +156,7 @@ export component MainWindow inherits Window {
     in-out property <bool> br-d-subscribed;
     in-out property <string> br-status;
     in-out property <bool> br-busy;
+    in property <bool> br-subscription-pending;
 
     // --- modstore page state ---
     in-out property <string> st-search;
@@ -154,9 +172,13 @@ export component MainWindow inherits Window {
     // --- local content page state ---
     in-out property <string> local-title;
     in-out property <string> local-search;
-    in-out property <[LocalRow]> local-active-rows;
-    in-out property <[LocalRow]> local-inactive-rows;
+    in property <[LocalRow]> local-rows;
+    in property <int> local-total;
+    in-out property <int> local-status-filter;
+    in property <bool> local-loading;
     in-out property <string> local-status;
+    in property <string> local-import-status;
+    in property <bool> local-import-busy;
     in-out property <bool> show-lib-modal: false;
     in-out property <[LibInstallRow]> lib-catalog;
     in-out property <bool> lib-busy: false;
@@ -216,6 +238,11 @@ export component MainWindow inherits Window {
     callback icon-clicked(string);
     callback nav-clicked(string);
     callback start-game(string);
+    callback runtime-open();
+    callback runtime-check();
+    callback runtime-install();
+    callback runtime-close();
+    callback runtime-selection-changed(int);
     callback stop-game();
     callback login-clicked();
     callback profile-clicked();
@@ -229,6 +256,7 @@ export component MainWindow inherits Window {
     callback local-toggle(int);
     callback local-remove(int);
     callback local-open-folder();
+    callback local-import(bool);
     callback lib-open-modal();
     callback lib-toggle-select(int);
     callback lib-select-missing();
@@ -302,6 +330,10 @@ export component MainWindow inherits Window {
     callback br-filter-changed();
     callback br-cancel();
     callback br-select(string);
+    callback br-toggle-selection(string);
+    callback br-clear-selection();
+    callback br-review-selected();
+    callback br-review-row(string);
     callback br-prev();
     callback br-next();
     callback br-subscribe-toggle();
@@ -310,6 +342,7 @@ export component MainWindow inherits Window {
     callback br-install();
     in-out property <bool> show-managed-install-modal: false;
     in-out property <string> managed-install-target;
+    in property <[string]> managed-install-items;
     callback br-view-steam();
 
     callback st-refresh();
@@ -484,7 +517,8 @@ export component MainWindow inherits Window {
 
                             if !root.game-running: TopIconButton {
                                 icon: IconSet.PlayCircle;
-                                tip: Tr.tip-start-game-mods;
+                                enabled: !root.local-import-busy;
+                                tip: root.local-import-busy ? root.local-import-status : Tr.tip-start-game-mods;
                                 text: Tr.btn-start-game-mods;
                                 clicked => {
                                     root.start-game("mods");
@@ -641,7 +675,11 @@ export component MainWindow inherits Window {
 
                             for item in root.nav-items: NavButton {
                                 label: item.label;
-                                active: root.current-page == item.id;
+                                    active: root.current-page == "browse"
+                                        ? (item.id == "browse" && root.br-list == 0)
+                                            || (item.id == "subscribed" && root.br-list == 1)
+                                            || (item.id == "favorited" && root.br-list == 2)
+                                        : root.current-page == item.id;
                                 clicked => {
                                     root.nav-clicked(item.id);
                                 }
@@ -661,16 +699,23 @@ export component MainWindow inherits Window {
                                 vertical-stretch: 1;
                                 is-libs: root.current-page == "mylibs";
                                 is-plugins: root.current-page == "myplugins";
-                                title <=> root.local-title;
+                                title: root.local-title;
                                 search <=> root.local-search;
-                                active-rows <=> root.local-active-rows;
-                                inactive-rows <=> root.local-inactive-rows;
-                                status <=> root.local-status;
+                                status-filter <=> root.local-status-filter;
+                                rows: root.local-rows;
+                                total: root.local-total;
+                                status: root.local-status;
+                                import-status: root.local-import-status;
+                                import-busy: root.local-import-busy;
+                                loading: root.local-loading;
+                                game-running: root.game-running;
                                 refresh => { root.local-refresh(); }
                                 filter-changed => { root.local-filter-changed(); }
                                 toggle(idx) => { root.local-toggle(idx); }
                                 remove(idx) => { root.local-remove(idx); }
                                 open-folder => { root.local-open-folder(); }
+                                import-content(folder) => { root.local-import(folder); }
+                                browse-workshop => { root.nav-clicked("browse"); }
                                 open-lib-modal => { root.lib-open-modal(); }
                                 open-plugin-modal => { root.plugin-open-modal(); }
                                 install-plugins => { root.plugin-install-default(); }
@@ -767,6 +812,9 @@ export component MainWindow inherits Window {
                                 total <=> root.br-total;
                                 items <=> root.br-items;
                                 selected <=> root.br-selected;
+                                selection-count: root.br-selection-count;
+                                install-results: root.br-install-results;
+                                installed-items: root.br-installed-items;
                                 has-detail <=> root.br-has-detail;
                                 d-title <=> root.br-d-title;
                                 d-author <=> root.br-d-author;
@@ -779,16 +827,22 @@ export component MainWindow inherits Window {
                                 d-subscribed <=> root.br-d-subscribed;
                                 status <=> root.br-status;
                                 busy <=> root.br-busy;
+                                subscription-pending: root.br-subscription-pending;
                                 refresh => { root.br-go(); }
                                 search-go => { root.br-go(); }
                                 filter-changed => { root.br-filter-changed(); }
                                 cancel => { root.br-cancel(); }
                                 select(id) => { root.br-select(id); }
+                                toggle-selection(id) => { root.br-toggle-selection(id); }
+                                clear-selection => { root.br-clear-selection(); }
+                                review-selected => { root.br-review-selected(); }
+                                open-installed => { root.icon-clicked("modmanager"); }
                                 prev-page => { root.br-prev(); }
                                 next-page => { root.br-next(); }
                                 subscribe-toggle => { root.br-subscribe-toggle(); }
                                 import-item => { root.br-import(); }
                                 install-item => { root.br-review-install(); }
+                                install-row(id) => { root.br-review-row(id); }
                                 view-on-steam => { root.br-view-steam(); }
                             }
                             if root.current-page == "modstore": StorePage {
@@ -832,6 +886,7 @@ export component MainWindow inherits Window {
                                 open-logs => { root.se-open-logs(); }
                                 make-bundle => { root.se-make-bundle(); }
                                 register-protocol => { root.se-register-protocol(); }
+                                open-runtime-setup => { root.runtime-open(); }
                             }
                             if root.current-page == "report": ReportPage {
                                 vertical-stretch: 1;
@@ -858,6 +913,34 @@ export component MainWindow inherits Window {
                                 attach => { root.rp-attach(); }
                                 confirm-yes => { root.rp-confirm-yes(); }
                                 confirm-no => { root.rp-confirm-no(); }
+                            }
+                        }
+                    }
+                }
+
+                if root.game-error != "": Rectangle {
+                    min-height: 54px;
+                    background: Palette.container;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        Text {
+                            text: root.game-error;
+                            color: Palette.on-surface;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if root.game-error-runtime: Button {
+                            text: Tr.runtime-setup-open;
+                            clicked => { root.runtime-open(); }
+                        }
+                        Button {
+                            text: "×";
+                            clicked => {
+                                root.game-error = "";
+                                root.game-error-runtime = false;
                             }
                         }
                     }
@@ -951,12 +1034,87 @@ export component MainWindow inherits Window {
         }
 
 
+        if root.show-runtime-setup: Rectangle {
+            background: #00000099;
+            TouchArea { }
+            Rectangle {
+                width: min(660px, parent.width - 40px);
+                height: min(570px, parent.height - 40px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Palette.container;
+                border-radius: Palette.radius-lg;
+                border-width: 1px;
+                border-color: Palette.primary;
+                TouchArea { }
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 10px;
+                    Text { text: Tr.runtime-setup-title; font-size: 16px; font-weight: 700; color: Palette.on-surface; }
+                    Text { text: Tr.runtime-setup-description; wrap: word-wrap; color: Palette.on-variant; font-size: 12px; }
+                    VerticalLayout {
+                        spacing: 4px;
+                        if root.runtime-target != "": Text { text: Tr.runtime-setup-game-folder; font-size: 12px; font-weight: 700; color: Palette.on-surface; }
+                        if root.runtime-target != "": Text { text: root.runtime-target; wrap: char-wrap; font-size: 12px; color: Palette.on-variant; }
+                    }
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: Tr.runtime-setup-current; font-size: 12px; font-weight: 700; color: Palette.on-surface; }
+                        if root.runtime-current != "": Text { text: root.runtime-current; wrap: word-wrap; color: Palette.on-variant; font-size: 12px; }
+                        Text { text: root.runtime-deployment; wrap: word-wrap; color: Palette.on-surface; font-size: 12px; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: Tr.runtime-setup-loader; color: Palette.on-surface; vertical-alignment: center; }
+                        ComboBox {
+                            model: ["0.7.3", "0.7.4 · " + Tr.runtime-setup-development];
+                            current-index <=> root.runtime-loader-index;
+                            enabled: root.runtime-check-available && !root.runtime-busy;
+                            selected(_) => {
+                                root.runtime-preview-ready = false;
+                                root.runtime-install-enabled = false;
+                                root.runtime-selection-changed(root.runtime-loader-index);
+                            }
+                        }
+                        ComboBox {
+                            model: [".NET 6", ".NET 7", ".NET 8", ".NET 9", ".NET 10", ".NET 11"];
+                            current-index <=> root.runtime-framework-index;
+                            enabled: root.runtime-check-available && !root.runtime-busy;
+                            selected(_) => { root.runtime-selection-changed(root.runtime-loader-index); }
+                        }
+                    }
+                    Text { text: Tr.runtime-setup-changes; font-size: 12px; font-weight: 700; color: Palette.on-surface; }
+                    ListCard {
+                        vertical-stretch: 1;
+                        min-height: 80px;
+                        ScrollView {
+                            width: parent.width;
+                            height: parent.height;
+                            VerticalLayout {
+                                padding: 10px;
+                                alignment: start;
+                                Text { text: root.runtime-changes; wrap: word-wrap; color: Palette.on-surface; font-size: 12px; }
+                            }
+                        }
+                    }
+                    Text { text: root.runtime-status; wrap: word-wrap; color: Palette.on-variant; font-size: 12px; }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        GregButton { text: Tr.modal-cancel; clicked => { root.runtime-close(); } }
+                        GregButton { text: Tr.runtime-setup-check; variant: "primary"; enabled: root.runtime-check-available && !root.runtime-busy; clicked => { root.runtime-check(); } }
+                        if root.runtime-install-enabled: GregButton { text: Tr.runtime-setup-install; enabled: !root.runtime-busy && root.runtime-preview-ready; clicked => { root.runtime-install(); } }
+                    }
+                }
+            }
+        }
+
         if root.show-managed-install-modal: Rectangle {
             background: #00000099;
             TouchArea { }
             Rectangle {
                 width: min(540px, parent.width - 40px);
-                height: 280px;
+                height: min(400px, parent.height - 40px, 265px + root.managed-install-items.length * 24px);
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 background: Palette.container;
@@ -968,15 +1126,33 @@ export component MainWindow inherits Window {
                     padding: 20px;
                     spacing: 12px;
                     Text { text: Tr.managed-install-title; font-size: 16px; font-weight: 700; color: Palette.on-surface; }
-                    Text { text: root.br-d-title; font-size: 13px; color: Palette.on-surface; overflow: elide; }
+                    ListCard {
+                        vertical-stretch: 1;
+                        min-height: 64px;
+                        ScrollView {
+                            width: parent.width;
+                            height: parent.height;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 6px;
+                                y: 0px;
+                                alignment: start;
+                                for item in root.managed-install-items: Text {
+                                    text: item;
+                                    font-size: 13px;
+                                    color: Palette.on-surface;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
                     Text { text: root.managed-install-target; wrap: word-wrap; font-size: 12px; color: Palette.primary; }
                     Text { text: Tr.managed-install-description; wrap: word-wrap; font-size: 12px; color: Palette.on-variant; }
-                    Rectangle { vertical-stretch: 1; }
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
                         GregButton { text: Tr.modal-cancel; clicked => { root.show-managed-install-modal = false; } }
-                        GregButton { text: Tr.managed-install-button; variant: "primary"; clicked => { root.br-install(); } }
+                        GregButton { text: Tr.managed-install-button; variant: "primary"; enabled: !root.br-busy; clicked => { root.br-install(); } }
                     }
                 }
             }

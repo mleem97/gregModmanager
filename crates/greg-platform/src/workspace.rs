@@ -416,10 +416,8 @@ pub fn copy_dir_recursive(source: &Path, dest: &Path) -> Result<()> {
         )));
     }
     std::fs::create_dir_all(dest).map_err(io_err)?;
-    for entry in walkdir::WalkDir::new(source)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in walkdir::WalkDir::new(source) {
+        let entry = entry.map_err(|error| io_err(error.into()))?;
         // Never follow or materialize symlinks from foreign content
         // (workshop items): jail-break and arbitrary-read risk.
         if entry.path().is_symlink() {

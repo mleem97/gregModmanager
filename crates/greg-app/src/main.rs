@@ -126,6 +126,28 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<AppState>>) {
     }
     {
         let state = Arc::clone(state);
+        ui.on_runtime_open(move || actions::runtime_open(&state));
+    }
+    {
+        let state = Arc::clone(state);
+        ui.on_runtime_check(move || actions::runtime_check(&state));
+    }
+    {
+        let state = Arc::clone(state);
+        ui.on_runtime_selection_changed(move |index| {
+            actions::runtime_selection_changed(&state, index)
+        });
+    }
+    {
+        let state = Arc::clone(state);
+        ui.on_runtime_install(move || actions::runtime_install(&state));
+    }
+    {
+        let state = Arc::clone(state);
+        ui.on_runtime_close(move || actions::runtime_close(&state));
+    }
+    {
+        let state = Arc::clone(state);
         ui.on_login_clicked(move || actions::login(&state));
     }
     {
@@ -160,7 +182,23 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<AppState>>) {
     }
     {
         let state = Arc::clone(state);
+        ui.on_br_review_row(move |id| actions::browse_review_row(&state, &id));
+    }
+    {
+        let state = Arc::clone(state);
         ui.on_br_install(move || actions::browse_install(&state));
+    }
+    {
+        let state = Arc::clone(state);
+        ui.on_br_toggle_selection(move |id| actions::browse_toggle_selection(&state, &id));
+    }
+    {
+        let state = Arc::clone(state);
+        ui.on_br_clear_selection(move || actions::browse_clear_selection(&state));
+    }
+    {
+        let state = Arc::clone(state);
+        ui.on_br_review_selected(move || actions::browse_review_selected(&state));
     }
     {
         let state = Arc::clone(state);
@@ -210,6 +248,10 @@ fn wire(ui: &MainWindow, state: &Arc<Mutex<AppState>>) {
     {
         let state = Arc::clone(state);
         ui.on_local_open_folder(move || actions::local_open_folder(&state));
+    }
+    {
+        let state = Arc::clone(state);
+        ui.on_local_import(move |folder| actions::local_import(&state, folder));
     }
     {
         let state = Arc::clone(state);

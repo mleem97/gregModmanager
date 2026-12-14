@@ -701,10 +701,10 @@ impl WorkshopService {
             .map(greg_core::util::sanitize_folder_name)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_import_folder_name(&detail.title, published_file_id));
-        let dest_root = available_project_root(&ws.workshop_dir(), &base);
-        if let Err(e) = std::fs::create_dir_all(dest_root.join("content")) {
-            return ImportOutcome::fail(format!("Cannot create project: {e}"));
-        }
+        let dest_root = match reserve_project_root(&ws.workshop_dir(), &base) {
+            Ok(path) => path,
+            Err(e) => return ImportOutcome::fail(format!("Cannot create project: {e}")),
+        };
         if let Err(e) = workspace::copy_dir_recursive(&src_dir, &dest_root.join("content")) {
             let _ = std::fs::remove_dir_all(&dest_root);
             return ImportOutcome::fail(format!("Copy failed: {e}"));
@@ -726,7 +726,12 @@ impl WorkshopService {
             fetch_preview_image(&detail.preview_image_url, &dest_root, log);
         meta.additional_previews =
             self.download_gallery(&dest_root, published_file_id, log, cancel);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(&dest_root);
+            return ImportOutcome::fail("Workshop import cancelled");
+        }
         if let Err(e) = workspace::save_metadata(&dest_root, &meta) {
+            let _ = std::fs::remove_dir_all(&dest_root);
             return ImportOutcome::fail(format!("Cannot save metadata: {e}"));
         }
         log(&format!("Imported to {}", dest_root.display()));
@@ -831,18 +836,22 @@ fn imported_content_kind(
         .unwrap_or(ProjectContentKind::PlacableObject))
 }
 
-fn available_project_root(workspace_root: &Path, base: &str) -> PathBuf {
-    let mut candidate = workspace_root.join(base);
-    if !candidate.exists() {
-        return candidate;
-    }
-    for suffix in 2..=10_000u32 {
-        candidate = workspace_root.join(format!("{base}_{suffix}"));
-        if !candidate.exists() {
-            return candidate;
+fn reserve_project_root(workspace_root: &Path, base: &str) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    std::fs::create_dir_all(workspace_root)?;
+    for suffix in 1..=10_000 {
+        let path = if suffix == 1 {
+            workspace_root.join(base)
+        } else {
+            workspace_root.join(format!("{base}_{suffix}"))
+        };
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
     }
-    candidate
+    Err(Error::new(ErrorKind::AlreadyExists, "No available workshop project folder"))
 }
 
 /// Downloads the preview image with magic-byte extension sniffing.

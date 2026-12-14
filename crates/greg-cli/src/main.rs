@@ -11,6 +11,8 @@ use clap::{Parser, Subcommand};
 use greg_core::docs::project_docs;
 use greg_core::models::{ProjectSyncState, RalphTaskStatus};
 
+const DEFAULT_PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 const APP_ID: u32 = greg_core::models::settings::DATA_CENTER_APP_ID;
 
 /// gregModmanager headless uploader.
@@ -94,6 +96,90 @@ enum Command {
     Status,
     /// List all workspace projects with sync state.
     List,
+    /// Check a built runtime bundle against its expected digest and loader version.
+    RuntimeBundleVerify {
+        archive: PathBuf,
+        sha256: String,
+        loader: String,
+    },
+    /// Verify a local runtime bundle and stage its files outside the game.
+    RuntimeBundleStage {
+        archive: PathBuf,
+        sha256: String,
+        loader: String,
+        game_root: PathBuf,
+        output: PathBuf,
+    },
+    /// Import an already downloaded Steam Workshop item into the managed workspace.
+    WorkshopImport {
+        item_id: u64,
+        download: PathBuf,
+        manager_base: PathBuf,
+    },
+    /// Enable or disable an imported Workshop package in one managed category.
+    WorkshopSetEnabled {
+        item_id: u64,
+        manager_base: PathBuf,
+        #[arg(value_parser = ["Mods", "Melons", "UserLibs"])]
+        category: String,
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Install a verified local runtime bundle into a stopped game and retain replaced files.
+    RuntimeBundleInstall {
+        archive: PathBuf,
+        sha256: String,
+        loader: String,
+        game_root: PathBuf,
+    },
+    /// Verify the installed runtime and print its framework (legacy if unspecified).
+    RuntimeProfile {
+        game_root: PathBuf,
+        manager_base: PathBuf,
+        #[arg(long)]
+        expect: Option<String>,
+    },
+    /// Inspect or roll back an interrupted runtime installation in a stopped game.
+    RuntimeBundleRecover {
+        game_root: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Check or install an Android APK using the ADB helper in a pinned installer.
+    LoaderAdb {
+        catalog: PathBuf,
+        sha256: String,
+        apk: PathBuf,
+        #[arg(long)]
+        apk_sha256: String,
+        #[arg(long)]
+        serial: String,
+        /// Use the ADB executable from the selected Android SDK.
+        #[arg(long)]
+        adb_path: Option<PathBuf>,
+        #[arg(long, default_value = DEFAULT_PYTHON)]
+        python: PathBuf,
+        /// Maximum wait in seconds per ADB command.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u32).range(1..))]
+        timeout: u32,
+        #[arg(long, conflicts_with = "replace")]
+        check: bool,
+        #[arg(long)]
+        replace: bool,
+    },
+    /// List the profiles in a verified embedded release catalog as JSON.
+    LoaderProfileList {
+        catalog: PathBuf,
+        sha256: String,
+    },
+    /// Validate and extract one loader profile from a trusted embedded release catalog.
+    LoaderProfileExtract {
+        catalog: PathBuf,
+        sha256: String,
+        major: u8,
+        rid: String,
+        output: PathBuf,
+    },
 }
 
 fn main() {
@@ -171,9 +257,207 @@ fn run(raw_args: Vec<String>) -> i32 {
             }
         },
         Command::List => run_list(),
+        Command::RuntimeBundleVerify {
+            archive,
+            sha256,
+            loader,
+        } => {
+            let result = greg_loader::runtime_bundle::VerifiedRuntimeBundle::open_local(
+                &archive, &sha256, &loader,
+            );
+            match result {
+                Ok(bundle) => {
+                    println!(
+                        "Validated runtime {} for MelonLoader {}",
+                        bundle.manifest().bundle_version,
+                        bundle.manifest().loader_version
+                    );
+                    0
+                }
+                Err(error) => {
+                    eprintln!("Runtime bundle validation failed: {error}");
+                    1
+                }
+            }
+        }
+        Command::RuntimeBundleStage {
+            archive,
+            sha256,
+            loader,
+            game_root,
+            output,
+        } => {
+            use greg_loader::{
+                runtime_bundle::VerifiedRuntimeBundle, runtime_install::RuntimeInstallPlan,
+            };
+            let result = VerifiedRuntimeBundle::open_local(&archive, &sha256, &loader)
+                .and_then(|bundle| RuntimeInstallPlan::prepare(bundle, &game_root))
+                .and_then(|plan| plan.stage_in(&output));
+            match result {
+                Ok(()) => {
+                    println!("Staged verified runtime files in {}", output.display());
+                    0
+                }
+                Err(error) => {
+                    eprintln!("Runtime bundle staging failed: {error}");
+                    1
+                }
+            }
+        }
+        Command::LoaderAdb { catalog, sha256, apk, apk_sha256, serial, adb_path, python, timeout, check, replace } => {
+            use greg_loader::embedded_profiles::EmbeddedProfiles;
+            let mut args = vec!["--serial".into(), serial.into(), "--sha256".into(), apk_sha256.into(),
+                                "--timeout".into(), timeout.to_string().into()];
+            if let Some(path) = adb_path {
+                args.push("--adb-path".into());
+                args.push(path.into_os_string());
+            }
+            if check { args.push("--check".into()); }
+            if replace { args.push("--replace".into()); }
+            args.push("--".into());
+            args.push(apk.into_os_string());
+            let result = std::fs::File::open(catalog)
+                .map_err(greg_loader::error::io_err)
+                .and_then(|file| EmbeddedProfiles::open_file(file, &sha256))
+                .and_then(|mut catalog| catalog.run_adb_helper(&python, &args));
+            match result {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(error) => {
+                    eprintln!("Android loader installer failed: {error}");
+                    1
+                }
+            }
+        }
+        Command::LoaderProfileList { catalog, sha256 } => {
+            use greg_loader::embedded_profiles::EmbeddedProfiles;
+            let result = std::fs::File::open(catalog)
+                .map_err(greg_loader::error::io_err)
+                .and_then(|file| EmbeddedProfiles::open_file(file, &sha256));
+            match result {
+                Ok(catalog) => {
+                    println!("{}", serde_json::json!({"schemaVersion": 1, "profiles": catalog.profiles()}));
+                    0
+                }
+                Err(error) => {
+                    eprintln!("Loader profile catalog could not be read: {error}");
+                    1
+                }
+            }
+        }
+        Command::WorkshopSetEnabled { item_id, manager_base, category, enabled } => {
+            match greg_loader::sync::set_workshop_category_enabled(&manager_base, item_id, &category, enabled) {
+                Ok(path) => { println!("{}", path.display()); 0 }
+                Err(error) => { eprintln!("Workshop state change failed: {error}"); 1 }
+            }
+        }
+        Command::WorkshopImport { item_id, download, manager_base } => {
+            let outcome = greg_loader::sync::sync_managed_item(item_id, &download, &manager_base);
+            if let Some(path) = outcome.path {
+                println!("{}", path.display());
+                0
+            } else {
+                eprintln!("Workshop import failed: {}", outcome.error.unwrap_or_default());
+                1
+            }
+        }
+        Command::LoaderProfileExtract {
+            catalog,
+            sha256,
+            major,
+            rid,
+            output,
+        } => match extract_loader_profile(&catalog, &sha256, major, &rid, &output) {
+            Ok(()) => {
+                println!(
+                    "Extracted verified .NET {major} / {rid} loader to {}",
+                    output.display()
+                );
+                0
+            }
+            Err(error) => {
+                eprintln!("Loader profile extraction failed: {error}");
+                1
+            }
+        },
+        Command::RuntimeProfile { game_root, manager_base, expect } => {
+            match greg_loader::managed_runtime::verified_runtime_profile(&game_root, &manager_base) {
+                Ok(profile) => {
+                    let actual = profile.as_deref().unwrap_or("legacy");
+                    if let Some(expected) = expect.filter(|expected| expected != actual) {
+                        eprintln!("Expected installed framework {expected}, found {actual}");
+                        1
+                    } else {
+                        println!("{actual}");
+                        0
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Installed runtime verification failed: {error}");
+                    1
+                }
+            }
+        }
+        Command::RuntimeBundleRecover { game_root, apply } => {
+            use greg_loader::runtime_install::{preview_runtime_recovery, recover_runtime_install};
+            let result = if apply {
+                recover_runtime_install(&game_root).map(|retained| {
+                    println!("Restored previous runtime. Recovery files: {}", retained.display());
+                })
+            } else {
+                preview_runtime_recovery(&game_root).map(|actions| {
+                    for action in actions {
+                        println!("{action:?}");
+                    }
+                })
+            };
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Runtime recovery failed: {error}");
+                    1
+                }
+            }
+        }
+        Command::RuntimeBundleInstall {
+            archive,
+            sha256,
+            loader,
+            game_root,
+        } => {
+            use greg_loader::{
+                runtime_bundle::VerifiedRuntimeBundle, runtime_install::RuntimeInstallPlan,
+            };
+            let result = VerifiedRuntimeBundle::open_local(&archive, &sha256, &loader)
+                .and_then(|bundle| RuntimeInstallPlan::prepare(bundle, &game_root))
+                .and_then(RuntimeInstallPlan::commit);
+            match result {
+                Ok(backup) => {
+                    println!("Installed verified runtime. Backup: {}", backup.display());
+                    0
+                }
+                Err(error) => {
+                    eprintln!("Runtime bundle installation failed: {error}");
+                    1
+                }
+            }
+        }
     };
     log.end_session();
     code
+}
+
+fn extract_loader_profile(
+    catalog: &Path,
+    sha256: &str,
+    major: u8,
+    rid: &str,
+    output: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use greg_loader::embedded_profiles::EmbeddedProfiles;
+
+    EmbeddedProfiles::open_file(std::fs::File::open(catalog)?, sha256)?
+        .extract_package(major, rid, output)?;
+    Ok(())
 }
 
 /// Translates legacy `--mode X` / `--upload` invocations to subcommands.

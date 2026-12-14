@@ -34,6 +34,22 @@ pub const ICON_SETTINGS: &str = "settings";
 
 /// Events from background threads, applied on the UI thread.
 pub enum UiEvent {
+    /// Local runtime deployment check for the selected game and workspace.
+    RuntimeDeployment {
+        generation: u64,
+        game_root: PathBuf,
+        workspace_root: PathBuf,
+        melonloader_detected: bool,
+        result: Result<Option<String>, String>,
+    },
+    /// A requested runtime release and its proposed file changes.
+    RuntimePreview {
+        generation: u64,
+        game_root: PathBuf,
+        result: Result<greg_loader::runtime_install::RuntimeInstallPlan, (&'static str, String)>,
+    },
+    /// Result of applying the reviewed runtime plan.
+    RuntimeInstalled(Result<PathBuf, String>),
     /// Steam backend finished connecting (swap into the service).
     BackendReady(Arc<dyn SteamBackend>),
     /// GregApi reachability tick.
@@ -111,6 +127,11 @@ pub struct AppState {
     pub browse_items: Vec<(u64, String)>,
     pub browse_detail_id: Option<u64>,
     pub browse_job: Option<JobHandle>,
+    /// Desired subscription state while the Workshop worker is active.
+    pub browse_subscription_pending: Option<bool>,
+    pub browse_selection: Vec<(u64, String)>,
+    pub browse_install_review: Option<(PathBuf, Vec<(u64, String)>)>,
+    pub browse_install_running: bool,
 
     /// Modstore caches.
     pub store_items: Vec<greg_modstore::models::ModStoreCatalogItem>,
@@ -127,6 +148,7 @@ pub struct AppState {
     pub local_scan_generation: u64,
     pub local_scan_running: bool,
     pub local_scan_pending: bool,
+    pub local_import_job: Option<JobHandle>,
     /// Selection flags for the "Install Libraries" modal (`FRAMEWORK_LIBRARIES` order).
     pub lib_selected: Vec<bool>,
     /// Background job for installing selected framework libraries.
@@ -139,6 +161,10 @@ pub struct AppState {
     pub session: Option<ActiveSession>,
     /// Tracked game session (supervised direct-exe launch).
     pub game_session: Option<greg_loader::launch::GameSession>,
+    pub runtime_deployment_generation: u64,
+    pub runtime_preview_generation: u64,
+    pub runtime_check_inflight: bool,
+    pub runtime_preview: Option<greg_loader::runtime_install::RuntimeInstallPlan>,
     /// Steamworks session released for the play session (see actions).
     pub steam_released: bool,
     /// OAuth request id awaiting the `greg://` callback (replay guard).
@@ -151,6 +177,8 @@ pub struct AppState {
     pub pack_service: greg_core::models::ModCollectionService,
     /// Selected pack id.
     pub selected_pack: Option<String>,
+    /// Applying a pack can wait for Steam callbacks and change managed files.
+    pub pack_apply_job: Option<JobHandle>,
     /// Pack ids in row order (resolves list indices).
     pub pack_order: Vec<String>,
 
@@ -250,6 +278,10 @@ impl AppState {
             browse_items: Vec::new(),
             browse_detail_id: None,
             browse_job: None,
+            browse_subscription_pending: None,
+            browse_selection: Vec::new(),
+            browse_install_review: None,
+            browse_install_running: false,
             store_items: Vec::new(),
             store_updates: Vec::new(),
             store_job: None,
@@ -261,17 +293,23 @@ impl AppState {
             local_scan_generation: 0,
             local_scan_running: false,
             local_scan_pending: false,
+            local_import_job: None,
             lib_selected: vec![false; greg_loader::local_content::FRAMEWORK_LIBRARIES.len()],
             lib_job: None,
             plugin_selected: vec![false; greg_loader::local_content::FRAMEWORK_PLUGINS.len()],
             plugin_job: None,
             session: None,
             game_session: None,
+            runtime_deployment_generation: 0,
+            runtime_preview_generation: 0,
+            runtime_check_inflight: false,
+            runtime_preview: None,
             steam_released: false,
             pending_request_id: None,
             problem_actions: Vec::new(),
             pack_service,
             selected_pack: None,
+            pack_apply_job: None,
             pack_order: Vec::new(),
             settings_lang_index: -1,
             events_tx,
@@ -376,6 +414,7 @@ impl AppState {
                 ui.set_nav_visible(true);
                 ui.set_nav_title(tr.get_nav_modmanager());
                 let mymods = tr.get_nav_my_mods();
+                let browse = tr.get_nav_browse();
                 let myplugins = tr.get_nav_my_plugins();
                 let mylibs = tr.get_nav_my_libs();
                 let modpacks = tr.get_nav_modpacks();
@@ -384,6 +423,7 @@ impl AppState {
                 let report = tr.get_nav_report();
                 ui.set_nav_items(model_of_structs(vec![
                     ("mymods", mymods.as_str()),
+                    ("browse", browse.as_str()),
                     ("myplugins", myplugins.as_str()),
                     ("mylibs", mylibs.as_str()),
                     ("modpacks", modpacks.as_str()),
@@ -401,11 +441,11 @@ impl AppState {
                 let subscribed = tr.get_nav_subscribed();
                 let favorited = tr.get_nav_favorited();
                 ui.set_nav_items(model_of_structs(vec![
-                    ("projects", projects.as_str()),
-                    ("new", new_project.as_str()),
                     ("browse", browse.as_str()),
                     ("subscribed", subscribed.as_str()),
                     ("favorited", favorited.as_str()),
+                    ("projects", projects.as_str()),
+                    ("new", new_project.as_str()),
                 ]));
             }
             _ => {

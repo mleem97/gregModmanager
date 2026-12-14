@@ -678,7 +678,11 @@ pub fn redact(text: &str) -> String {
         }
         let matched = markers
             .iter()
-            .find(|m| i + m.len() <= bytes.len() && text[i..i + m.len()].eq_ignore_ascii_case(m))
+            .find(|marker| {
+                bytes
+                    .get(i..i + marker.len())
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(marker.as_bytes()))
+            })
             .copied();
         match matched {
             Some(marker) => {
@@ -721,8 +725,7 @@ pub fn redact(text: &str) -> String {
                 }
             }
             None => {
-                // Safety for multi-byte UTF-8: copy one byte at a time when the
-                // next char is not an ASCII marker boundary.
+                // Advance by a whole character to stay on UTF-8 boundaries.
                 let ch = text[i..].chars().next().unwrap_or('\0');
                 out.push(ch);
                 i += ch.len_utf8();
@@ -990,6 +993,13 @@ mod tests {
         assert!(!out.contains("ghp_"));
         assert!(out.contains("[REDACTED]"));
         assert!(!out.contains("abcdefghijklmnopqrstuvwxyz"));
+    }
+
+    #[test]
+    fn redact_preserves_localized_install_guard_and_masks_secrets_next_to_unicode() {
+        let guard = crate::l10n::get("en", "Game_BlockedWhileRunning");
+        assert_eq!(redact(&guard), guard);
+        assert_eq!(redact("ä TOKEN=fake—続"), "ä [REDACTED]—続");
     }
 
     #[test]
