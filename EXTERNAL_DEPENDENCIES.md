@@ -86,3 +86,5 @@ build and is not a redistribution dependency. See
 `MelonLoader.dll` reference is a game-environment dependency, not a Rust crate.
 Configure the reference on the build machine without committing machine-specific
 game paths or copied game binaries.
+
+The optional `gregcli loader-adb` command requires Python 3.11+ (selectable with `--python`) and Android SDK Platform-Tools `adb` on PATH.

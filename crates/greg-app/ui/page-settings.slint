@@ -29,6 +29,7 @@ export component SettingsPage inherits VerticalLayout {
     callback open-logs();
     callback make-bundle();
     callback register-protocol();
+    callback open-runtime-setup();
 
     spacing: 8px;
     padding: 18px;
@@ -96,6 +97,12 @@ export component SettingsPage inherits VerticalLayout {
                         clicked => { root.apply-gameroot(); }
                     }
                 }
+            }
+            GregButton {
+                text: Tr.runtime-setup-open;
+                has-icon: true;
+                icon: IconSet.Package;
+                clicked => { root.open-runtime-setup(); }
             }
             FieldRow {
                 label: Tr.settings-modstore-api;

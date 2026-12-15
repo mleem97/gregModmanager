@@ -6,6 +6,13 @@ The game must never independently mirror arbitrary Workshop files into its own
 installation. Manager-side import restrictions alone cannot enforce this inside
 an already running Unity game.
 
+**Release blocked:** independent review found that the proposed loader,
+Companion and gregCore integrations check files or paths and subsequently use
+them again without an atomic binding. Concurrent replacement can therefore
+invalidate those checks. The setup and runtime must not be released as secure
+until these races are fixed and independently re-reviewed. Real Windows and
+Proton game tests also remain outstanding.
+
 ## Existing runtime evidence
 
 The inspected sources are independent repositories, not the frozen C# reference
@@ -38,6 +45,7 @@ The manager sets these per-launch environment variables only for managed runs:
 | `GREGMODMANAGER_ROOT` | Absolute selected manager base |
 | `GREGMODMANAGER_SESSION` | Unique ASCII alphanumeric/hyphen session identifier |
 | `GREGMODMANAGER_READY` | `<base>/Configs/runtime/<session>.ready.json` |
+| `GREGMODMANAGER_DESCRIPTOR_SHA256` | SHA-256 of the exact descriptor bytes validated for this launch |
 
 The launcher checks the reviewed runtime descriptor at
 `<game>/UserData/gregModmanager/runtime-v1.json`. Paths are relative to the game
@@ -50,6 +58,8 @@ root and must identify the deployed patched artifacts, for example:
   "companionPath": "Plugins/gregPlugin.Companion.dll",
   "coreSha256": "<SHA256 of deployed patched gregCore.dll>",
   "companionSha256": "<SHA256 of deployed patched gregPlugin.Companion.dll>",
+  "loaderPath": "MelonLoader/net6/MelonLoader.dll",
+  "loaderSha256": "<SHA256 of deployed patched MelonLoader.dll>",
   "startupHook": true
 }
 ```
@@ -57,8 +67,25 @@ root and must identify the deployed patched artifacts, for example:
 Replace the example paths with the actual installed paths. Generate hashes after
 building and installing the reviewed artifacts. A descriptor with matching hashes
 is static deployment evidence, not proof that runtime patching succeeded.
+The loader fields must occur together, and the loader path must be `MelonLoader/net6/MelonLoader.dll` or
+`MelonLoader/net10.0/MelonLoader.dll`. Older v1 descriptors without either field
+remain accepted and still require the same-session readiness confirmation.
 `startupHook: true` is an operator assertion requiring the maintained loader hook
 below; setting the flag on an unpatched installation is insufficient.
+
+The manager also contains a read-only runtime bundle validator and a download
+function. The latter selects an exact asset from the 100 most recent Companion
+GitHub releases, checks its release digest and verifies its ZIP manifest and every
+listed file. It retains the verified bytes for later use. Neither function
+installs or updates a runtime. Settings offers a localized preview of detected
+components and proposed file changes; installation remains disabled. A complete
+guided installer and a released, tested bundle are still required. The launch
+error links to the same setup dialog. It shows the selected game folder and
+checks the installed descriptor and file hashes offline before any optional
+bundle request. Each managed launch still needs its own readiness confirmation.
+Build CI can call `gregcli runtime-bundle-verify
+<archive> <sha256:digest> <loader-version>` to check a bundle with the same ZIP
+validator; the supplied digest in that command does not establish provenance.
 
 The early Companion bootstrap writes
 `<ready>.sources.json` with `schemaVersion`, matching `session` and
@@ -89,6 +116,10 @@ loader may catch it and continue with vanilla Workshop copying. The manager must
 also stop a launched process if no valid same-session acknowledgement arrives
 before its startup deadline. Never accept a previous session's file.
 
+GregCore may publish a terminal negative acknowledgement for the same session.
+It sets `vanillaBlocked: false` and includes an `errorCode` such as
+`UNSUPPORTED_GAME_BUILD`. The manager shows the cause and stops the managed launch.
+
 For native assets the patch redirects `LoadAllMods` and the blocked Workshop sync
 entry to the verified `LoadModPack(string)` read routine using managed
 `config.json` packages. Native DLL entries are rejected; executable mods belong
@@ -97,6 +128,12 @@ absolute/traversal/link escapes. No asset copy into StreamingAssets occurs.
 `ModConfigs` is a persistent manager-owned config location; existing third-party
 mods must opt into this path rather than assuming their game-root UserData paths
 have silently moved.
+
+Unsubscribing from the Workshop detail view or by applying a modpack moves the owned payload in each
+managed category to a retired directory outside the active categories.
+`ModConfigs/<item-id>` stays in place. If Steam rejects the unsubscribe, the
+manager restores the parked payload. A later explicit import can install a
+fresh copy.
 
 ## Apply and build in isolated checkouts
 
@@ -165,3 +202,26 @@ known game build and each supported native/Proton platform:
 
 This contract coordinates trusted local components. It does not sandbox arbitrary
 third-party native or .NET code: such code runs with the user's filesystem rights.
+
+## Embedded MelonLoader profile catalog
+
+The MelonLoader Fix release can provide a loader-only ZIP catalog containing
+one package per CoreCLR major and platform. The Rust `greg_loader::embedded_profiles`
+module accepts the catalog bytes and an expected SHA-256 from trusted release
+metadata. It verifies the selected profile ZIP before returning owned bytes
+to a caller. The catalog is directly readable by Rust, including when its
+filename ends in .pyz.
+
+This reader supplies profile selection to a future installation transaction.
+The managed installer still needs a versioned descriptor, the verified
+Companion pre-scan path and same-session readiness. The existing managed
+runtime v1 format and Workshop guardrails continue to apply.
+
+## Pinned runtime mirror
+
+Set `GREG_RUNTIME_MIRROR_URL` to the direct HTTPS download URL of a reviewed
+runtime ZIP and `GREG_RUNTIME_MIRROR_SHA256` to its 64 hexadecimal SHA-256
+digits before starting the Modmanager. Use a digest from trusted release
+configuration. The runtime dialog verifies the archive and file hashes
+before enabling installation. With neither variable set, it discovers
+compatible GitHub Companion releases as usual.

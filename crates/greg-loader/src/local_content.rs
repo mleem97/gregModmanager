@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{io_err, LoaderError, Result};
 
+pub(crate) const LOCAL_FOLDER_MARKER: &str = ".greg-local-folder";
+
 /// Local content kinds for the three pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LocalContentKind {
@@ -84,11 +86,26 @@ pub fn folders(game_root: &Path, kind: LocalContentKind) -> Vec<PathBuf> {
 
 /// Managed folders below the explicit `GameModding` root. No game-root fallbacks.
 pub fn folders_managed(root: &Path, kind: LocalContentKind) -> Vec<PathBuf> {
-    vec![root.join(match kind {
+    vec![managed_folder(root, kind)]
+}
+
+pub(crate) fn managed_folder(root: &Path, kind: LocalContentKind) -> PathBuf {
+    root.join(match kind {
         LocalContentKind::Mods => "Mods",
         LocalContentKind::Plugins => "Melons",
         LocalContentKind::Libs => "UserLibs",
-    })]
+    })
+}
+
+pub(crate) fn without_disabled_suffix(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((original, suffix)) if suffix.eq_ignore_ascii_case("disabled") => original,
+        _ => name,
+    }
+}
+
+fn is_local_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path.join(LOCAL_FOLDER_MARKER)).is_ok_and(|meta| meta.is_file())
 }
 
 /// Recursively scans managed Workshop packages without following symlinks.
@@ -98,31 +115,41 @@ pub fn scan_managed(root: &Path, kind: LocalContentKind) -> Vec<LocalContentEntr
         if crate::sync::validate_managed_path(&folder).is_err() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(&folder)
+        let mut walker = walkdir::WalkDir::new(&folder)
             .follow_links(false)
-            .into_iter()
-            .filter_entry(|entry| {
-                entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
-            })
-            .filter_map(|entry| entry.ok())
-        {
-            if kind == LocalContentKind::Mods
-                && entry.file_type().is_dir()
-                && entry.path().join("config.json").is_file()
-            {
+            .into_iter();
+        while let Some(entry) = walker.next() {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy();
+            if entry.depth() > 0 && name.starts_with('.') {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
+            let original_name = without_disabled_suffix(&name);
+            let enabled = original_name == name;
+            if entry.file_type().is_dir() {
+                let is_native =
+                    kind == LocalContentKind::Mods && entry.path().join("config.json").is_file();
+                let is_local = is_local_folder(entry.path());
+                let is_workshop = entry.depth() == 1 && crate::sync::is_workshop_package(entry.path());
+                if enabled && !is_native && !is_local && !is_workshop {
+                    continue;
+                }
+                if !enabled || is_local {
+                    walker.skip_current_dir();
+                }
                 let path = entry.path().to_path_buf();
-                let folder_name = entry.file_name().to_string_lossy();
-                let name = folder_name
-                    .strip_suffix(".disabled")
-                    .unwrap_or(&folder_name)
-                    .to_owned();
+                let location = path.strip_prefix(root).unwrap_or(&path).display();
                 entries.push(LocalContentEntry {
-                    name,
-                    detail: format!(
-                        "config.json · {}",
-                        path.strip_prefix(root).unwrap_or(&path).display()
-                    ),
-                    enabled: !folder_name.ends_with(".disabled"),
+                    name: original_name.to_owned(),
+                    detail: if is_native {
+                        format!("config.json · {location}")
+                    } else {
+                        location.to_string()
+                    },
+                    enabled,
                     path,
                 });
                 continue;
@@ -131,15 +158,9 @@ pub fn scan_managed(root: &Path, kind: LocalContentKind) -> Vec<LocalContentEntr
                 continue;
             }
             let path = entry.path().to_path_buf();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let (name, enabled) = match name.strip_suffix(".disabled") {
-                Some(original) => (original.to_owned(), false),
-                None => (name, true),
-            };
-            if kind != LocalContentKind::Libs && !name.to_ascii_lowercase().ends_with(".dll") {
+            if kind != LocalContentKind::Libs
+                && !original_name.to_ascii_lowercase().ends_with(".dll")
+            {
                 continue;
             }
             if kind == LocalContentKind::Mods
@@ -161,7 +182,7 @@ pub fn scan_managed(root: &Path, kind: LocalContentKind) -> Vec<LocalContentEntr
                 .and_then(|parent| parent.strip_prefix(root).ok())
                 .unwrap_or(&folder);
             entries.push(LocalContentEntry {
-                name,
+                name: original_name.to_owned(),
                 detail: format!("{size} · {}", location.display()),
                 enabled,
                 path,
@@ -940,61 +961,55 @@ pub fn signature(game_root: &Path, kind: LocalContentKind) -> String {
     parts.join("\n")
 }
 
-/// Toggles an entry (`.dll` ↔ `.dll.disabled`). Non-DLL files cannot toggle.
+/// Toggles an installed entry by adding or removing the `.disabled` suffix.
 pub fn set_enabled(entry: &LocalContentEntry, enabled: bool) -> Result<PathBuf> {
+    if let Some(id) = crate::sync::workshop_package_id(&entry.path) {
+        let category = entry.path.parent().ok_or_else(|| {
+            LoaderError::InvalidArtefact("missing Workshop category".into())
+        })?;
+        let managed = category.parent().ok_or_else(|| {
+            LoaderError::InvalidArtefact("missing Workshop root".into())
+        })?;
+        return crate::sync::toggle_workshop_category(
+            managed, id, category.file_name().and_then(|name| name.to_str()).unwrap_or(""), enabled,
+        );
+    }
+    rename_enabled_entry(entry, enabled)
+}
+
+pub(crate) fn rename_enabled_entry(entry: &LocalContentEntry, enabled: bool) -> Result<PathBuf> {
     if entry.enabled == enabled {
         return Ok(entry.path.clone());
     }
-    if entry.path.is_dir() {
-        let target = if enabled {
-            let name = entry
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".disabled"))
-                .ok_or_else(|| {
-                    LoaderError::InvalidArtefact("not a disabled native package".into())
-                })?;
-            entry.path.with_file_name(name)
-        } else {
-            entry.path.with_file_name(format!(
-                "{}.disabled",
-                entry.path.file_name().unwrap_or_default().to_string_lossy()
-            ))
-        };
-        crate::sync::validate_managed_path(&entry.path)?;
-        crate::sync::validate_managed_path(&target)?;
-        if !entry.path.join("config.json").is_file() {
-            return Err(LoaderError::InvalidArtefact(
-                "not a native mod package".into(),
-            ));
-        }
-        if entry.enabled == enabled {
-            return Ok(entry.path.clone());
-        }
-        if target.exists() {
-            return Err(LoaderError::InvalidArtefact(
-                "native package target already exists".into(),
-            ));
-        }
-        std::fs::rename(&entry.path, &target).map_err(io_err)?;
-        return Ok(target);
-    }
-    if entry.enabled == enabled {
-        return Ok(entry.path.clone());
+    let name = entry.path.file_name().ok_or_else(|| {
+        LoaderError::InvalidArtefact("local content path is missing a name".into())
+    })?;
+    if entry.enabled
+        && entry.path.is_dir()
+        && !is_local_folder(&entry.path)
+        && !crate::sync::is_workshop_package(&entry.path)
+        && !entry.path.join("config.json").is_file()
+    {
+        return Err(LoaderError::InvalidArtefact("not a managed package".into()));
     }
     let target = if enabled {
-        entry
-            .path
-            .to_string_lossy()
-            .strip_suffix(".disabled")
-            .map(PathBuf::from)
-            .ok_or_else(|| LoaderError::Other("not a disabled assembly".into()))?
+        let name = name.to_string_lossy();
+        let original = without_disabled_suffix(&name);
+        if original == name {
+            return Err(LoaderError::InvalidArtefact("not disabled".into()));
+        }
+        entry.path.with_file_name(original)
     } else {
-        PathBuf::from(format!("{}.disabled", entry.path.display()))
+        let mut disabled = name.to_os_string();
+        disabled.push(".disabled");
+        entry.path.with_file_name(disabled)
     };
-    if target.is_file() {
-        let _ = std::fs::remove_file(&target);
+    crate::sync::validate_managed_path(&entry.path)?;
+    crate::sync::validate_managed_path(&target)?;
+    if target.exists() {
+        return Err(LoaderError::InvalidArtefact(
+            "toggle target already exists".into(),
+        ));
     }
     std::fs::rename(&entry.path, &target).map_err(io_err)?;
     Ok(target)
@@ -1002,8 +1017,16 @@ pub fn set_enabled(entry: &LocalContentEntry, enabled: bool) -> Result<PathBuf> 
 
 /// Removes an installed file. Callers confirm first (UI dialog).
 pub fn remove(entry: &LocalContentEntry) -> Result<()> {
-    if entry.path.is_dir() && entry.path.join("config.json").is_file() {
-        crate::sync::validate_managed_path(&entry.path)?;
+    crate::sync::validate_managed_path(&entry.path)?;
+    let disabled_folder = entry.path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        without_disabled_suffix(&name) != name
+    });
+    if entry.path.is_dir()
+        && (disabled_folder
+            || is_local_folder(&entry.path)
+            || entry.path.join("config.json").is_file())
+    {
         std::fs::remove_dir_all(&entry.path).map_err(io_err)?;
         return Ok(());
     }

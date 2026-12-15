@@ -22,6 +22,210 @@ use crate::{
 // Tick: drain events + background jobs (runs on the UI thread).
 // ---------------------------------------------------------------------------
 
+pub fn runtime_open(state: &Arc<std::sync::Mutex<AppState>>) {
+    let mut guard = state.lock().expect("state");
+    if guard.ui().get_runtime_busy() && !guard.runtime_check_inflight {
+        return;
+    }
+    guard.runtime_deployment_generation = guard.runtime_deployment_generation.wrapping_add(1);
+    guard.runtime_preview_generation = guard.runtime_preview_generation.wrapping_add(1);
+    guard.runtime_preview = None;
+    let root = game_root_of(&guard);
+    let executable = runtime_game_executable(&root);
+    let ui = guard.ui();
+    ui.set_runtime_target(root.to_string_lossy().into_owned().into());
+    ui.set_runtime_current("".into());
+    ui.set_runtime_deployment(
+        l10n::get(
+            &guard.lang,
+            if executable.is_some() {
+                "Runtime_DeploymentChecking"
+            } else {
+                "Runtime_GameMissing"
+            },
+        )
+        .into(),
+    );
+    ui.set_runtime_check_available(executable.as_deref().is_some_and(runtime_preview_supported));
+    ui.set_runtime_status(
+        l10n::get(
+            &guard.lang,
+            if guard.runtime_check_inflight {
+                "Runtime_Checking"
+            } else if executable.is_some() && !ui.get_runtime_check_available() {
+                "Runtime_PlatformUnsupported"
+            } else {
+                "Runtime_InstallBlocked"
+            },
+        )
+        .into(),
+    );
+    ui.set_runtime_changes("".into());
+    ui.set_runtime_busy(guard.runtime_check_inflight);
+    ui.set_runtime_preview_ready(false);
+    ui.set_runtime_install_enabled(false);
+    ui.set_show_runtime_setup(true);
+
+    if executable.is_some() {
+        check_runtime_deployment(&guard, root);
+    }
+}
+
+fn check_runtime_deployment(state: &AppState, root: PathBuf) {
+    let generation = state.runtime_deployment_generation;
+    let workspace_root = state.workspace.root().to_path_buf();
+    let tx = state.events_tx.clone();
+    state.runtime.spawn_blocking(move || {
+        let melonloader_detected =
+            greg_loader::installers::detect_melon_loader(&root).installed;
+        let result =
+            greg_loader::managed_runtime::verified_runtime_profile(&root, &workspace_root)
+                .map_err(|error| error.to_string());
+        let _ = tx.send(UiEvent::RuntimeDeployment {
+            generation,
+            game_root: root,
+            workspace_root,
+            melonloader_detected,
+            result,
+        });
+    });
+}
+
+fn runtime_game_executable(root: &Path) -> Option<PathBuf> {
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    greg_loader::game::GameAdapterRegistry::with_defaults()
+        .detect(Some(root))
+        .and_then(|(_, installation)| installation.executable_path)
+}
+
+fn runtime_preview_supported(executable: &Path) -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    )) && executable
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+}
+
+pub fn runtime_selection_changed(state: &Arc<std::sync::Mutex<AppState>>, _index: i32) {
+    let mut guard = state.lock().expect("state");
+    guard.runtime_preview_generation = guard.runtime_preview_generation.wrapping_add(1);
+    guard.runtime_preview = None;
+    let ui = guard.ui();
+    if guard.runtime_check_inflight {
+        return;
+    }
+    ui.set_runtime_preview_ready(false);
+    ui.set_runtime_install_enabled(false);
+    ui.set_runtime_changes("".into());
+    ui.set_runtime_status(l10n::get(&guard.lang, "Runtime_InstallBlocked").into());
+}
+
+pub fn runtime_close(state: &Arc<std::sync::Mutex<AppState>>) {
+    let mut guard = state.lock().expect("state");
+    if guard.ui().get_runtime_busy() && !guard.runtime_check_inflight {
+        return;
+    }
+    guard.runtime_deployment_generation = guard.runtime_deployment_generation.wrapping_add(1);
+    guard.runtime_preview_generation = guard.runtime_preview_generation.wrapping_add(1);
+    guard.runtime_preview = None;
+    guard.ui().set_show_runtime_setup(false);
+}
+
+pub fn runtime_check(state: &Arc<std::sync::Mutex<AppState>>) {
+    let (generation, root, loader, major, tx) = {
+        let mut guard = state.lock().expect("state");
+        let ui = guard.ui();
+        if !ui.get_show_runtime_setup() || ui.get_runtime_busy() {
+            return;
+        }
+        let root = game_root_of(&guard);
+        let Some(executable) = runtime_game_executable(&root) else {
+            ui.set_runtime_status(l10n::get(&guard.lang, "Runtime_GameMissing").into());
+            return;
+        };
+        if !runtime_preview_supported(&executable) {
+            ui.set_runtime_status(l10n::get(&guard.lang, "Runtime_PlatformUnsupported").into());
+            return;
+        }
+        let loader = if ui.get_runtime_loader_index() == 1 {
+            "0.7.4"
+        } else {
+            "0.7.3"
+        };
+        guard.runtime_preview_generation = guard.runtime_preview_generation.wrapping_add(1);
+        guard.runtime_preview = None;
+        guard.runtime_check_inflight = true;
+        ui.set_runtime_busy(true);
+        ui.set_runtime_preview_ready(false);
+        ui.set_runtime_install_enabled(false);
+        ui.set_runtime_changes("".into());
+        ui.set_runtime_status(l10n::get(&guard.lang, "Runtime_Checking").into());
+        (
+            guard.runtime_preview_generation,
+            root,
+            loader,
+            ui.get_runtime_framework_index() + 6,
+            guard.events_tx.clone(),
+        )
+    };
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(|| {
+            let bundle = greg_loader::runtime_bundle::download_runtime_profile(loader, major)
+                .map_err(|e| ("Runtime_CheckFailed", e.to_string()))?;
+            greg_loader::runtime_install::RuntimeInstallPlan::prepare(bundle, &root)
+                .map_err(|e| ("Runtime_PreviewTargetFailed", e.to_string()))
+        })
+        .unwrap_or_else(|_| {
+            Err((
+                "Runtime_CheckFailed",
+                "runtime preview worker failed".into(),
+            ))
+        });
+        let _ = tx.send(UiEvent::RuntimePreview {
+            generation,
+            game_root: root,
+            result,
+        });
+    });
+}
+
+pub fn runtime_install(state: &Arc<std::sync::Mutex<AppState>>) {
+    let mut guard = state.lock().expect("state");
+    let ui = guard.ui();
+    if !ui.get_show_runtime_setup() || ui.get_runtime_busy() {
+        return;
+    }
+    let Some(plan) = guard.runtime_preview.as_ref() else {
+        return;
+    };
+    if game_root_of(&guard).canonicalize().ok().as_deref() != Some(plan.game_root()) {
+        guard.runtime_preview = None;
+        ui.set_runtime_install_enabled(false);
+        ui.set_runtime_preview_ready(false);
+        ui.set_runtime_status(l10n::get(&guard.lang, "Runtime_TargetChanged").into());
+        return;
+    }
+    if guard.game_session.is_some() || greg_loader::launch::any_game_process_running() {
+        ui.set_runtime_status(l10n::get(&guard.lang, "Runtime_StopGame").into());
+        return;
+    }
+    let plan = guard.runtime_preview.take().expect("checked preview");
+    ui.set_runtime_busy(true);
+    ui.set_runtime_preview_ready(false);
+    ui.set_runtime_install_enabled(false);
+    ui.set_runtime_status(l10n::get(&guard.lang, "Runtime_Installing").into());
+    let tx = guard.events_tx.clone();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(|| plan.commit())
+            .map_err(|_| "runtime installation worker failed".to_owned())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+        let _ = tx.send(UiEvent::RuntimeInstalled(result));
+    });
+}
+
 /// Drains all channels and applies results to properties.
 pub fn tick(state: &mut AppState) {
     // Background events (connect, probe).
@@ -34,6 +238,140 @@ pub fn tick(state: &mut AppState) {
     };
     for event in events {
         match event {
+            UiEvent::RuntimeDeployment {
+                generation,
+                game_root,
+                workspace_root,
+                melonloader_detected,
+                result,
+            } => {
+                let ui = state.ui();
+                if generation != state.runtime_deployment_generation || !ui.get_show_runtime_setup()
+                {
+                    continue;
+                }
+                if game_root != game_root_of(state)
+                    || workspace_root.as_path() != state.workspace.root()
+                {
+                    ui.set_runtime_deployment(
+                        l10n::get(&state.lang, "Runtime_TargetChanged").into(),
+                    );
+                    ui.set_runtime_check_available(false);
+                    continue;
+                }
+                let loader = if melonloader_detected {
+                    "Runtime_LoaderDetected"
+                } else {
+                    "Runtime_LoaderMissing"
+                };
+                ui.set_runtime_current(l10n::get(&state.lang, loader).into());
+                let status = match result {
+                    Ok(profile) => {
+                        if let Some(framework) = profile {
+                            let detected = l10n::get(&state.lang, "Runtime_LoaderDetected");
+                            ui.set_runtime_current(format!("{detected} ({framework})").into());
+                        }
+                        "Runtime_DeploymentVerified"
+                    }
+                    Err(error) => {
+                        state.push_log(&format!("Installed runtime check failed: {error}"));
+                        "Runtime_DeploymentUnverified"
+                    }
+                };
+                ui.set_runtime_deployment(l10n::get(&state.lang, status).into());
+            }
+            UiEvent::RuntimePreview {
+                generation,
+                game_root,
+                result,
+            } => {
+                state.runtime_check_inflight = false;
+                if generation != state.runtime_preview_generation
+                    || !state.ui().get_show_runtime_setup()
+                {
+                    if state.ui().get_show_runtime_setup() {
+                        state.ui().set_runtime_busy(false);
+                        state.ui().set_runtime_status(
+                            l10n::get(&state.lang, "Runtime_InstallBlocked").into(),
+                        );
+                    }
+                    continue;
+                }
+                let ui = state.ui();
+                ui.set_runtime_busy(false);
+                if game_root != game_root_of(state) {
+                    ui.set_runtime_status(l10n::get(&state.lang, "Runtime_TargetChanged").into());
+                    ui.set_runtime_check_available(false);
+                    continue;
+                }
+                match result {
+                    Ok(plan) => {
+                        let manifest = plan.bundle().manifest();
+                        let framework = match manifest.loader_framework() {
+                            Ok(framework) => framework,
+                            Err(error) => {
+                                state.push_log(&format!("Invalid runtime profile: {error}"));
+                                ui.set_runtime_status(l10n::get(&state.lang, "Runtime_CheckFailed").into());
+                                continue;
+                            }
+                        };
+                        let status = l10n::format(
+                            &state.lang,
+                            "Runtime_PreviewStatus",
+                            &[
+                                &manifest.bundle_version,
+                                &manifest.loader_version,
+                                &framework,
+                            ],
+                        );
+                        let rows: Vec<String> = plan
+                            .changes()
+                            .iter()
+                            .map(|change| {
+                                let key = match change.action {
+                                    greg_loader::runtime_bundle::RuntimeFileAction::Create => {
+                                        "Runtime_Create"
+                                    }
+                                    greg_loader::runtime_bundle::RuntimeFileAction::Replace => {
+                                        "Runtime_Replace"
+                                    }
+                                };
+                                format!("{}: {}", l10n::get(&state.lang, key), change.path)
+                            })
+                            .collect();
+                        ui.set_runtime_changes(rows.join("\n").into());
+                        ui.set_runtime_preview_ready(true);
+                        ui.set_runtime_install_enabled(true);
+                        ui.set_runtime_status(status.into());
+                        state.runtime_preview = Some(plan);
+                    }
+                    Err((key, error)) => {
+                        state.push_log(&format!("Runtime preview failed: {error}"));
+                        ui.set_runtime_status(l10n::get(&state.lang, key).into());
+                    }
+                }
+            }
+            UiEvent::RuntimeInstalled(result) => {
+                let ui = state.ui();
+                ui.set_runtime_busy(false);
+                ui.set_runtime_changes("".into());
+                state.runtime_deployment_generation = state.runtime_deployment_generation.wrapping_add(1);
+                ui.set_runtime_current("".into());
+                let root = game_root_of(state);
+                if runtime_game_executable(&root).is_some() && ui.get_show_runtime_setup() {
+                    ui.set_runtime_deployment(l10n::get(&state.lang, "Runtime_DeploymentChecking").into());
+                    check_runtime_deployment(state, root);
+                } else {
+                    ui.set_runtime_deployment(l10n::get(&state.lang, "Runtime_DeploymentUnverified").into());
+                }
+                let (key, detail) = match result {
+                    Ok(backup) => ("Runtime_Installed", backup.display().to_string()),
+                    Err(error) => ("Runtime_InstallFailed", error),
+                };
+                let message = l10n::format(&state.lang, key, &[&detail]);
+                state.push_log(&message);
+                ui.set_runtime_status(message.into());
+            }
             UiEvent::BackendReady(backend) => {
                 let prev_key = state.steam.web_api_key();
                 state.backend = Arc::clone(&backend);
@@ -117,9 +455,11 @@ pub fn tick(state: &mut AppState) {
     drain_sync(state);
     drain_thumb(state);
     drain_browse(state);
+    drain_pack_apply(state);
     drain_store(state);
     drain_lib_install(state);
     drain_plugin_install(state);
+    drain_local_import(state);
     // Language switch watch (also wired via se-apply-lang callback).
     let lang_index = state.ui().get_se_lang();
     if state.settings_lang_index != lang_index {
@@ -170,8 +510,8 @@ pub fn on_icon(state: &Arc<std::sync::Mutex<AppState>>, icon: &str) {
             local_refresh(&mut state.lock().expect("state"));
         }
         ICON_WORKSHOP => {
-            AppState::apply_icon_state(&guard.ui(), ICON_WORKSHOP, "projects");
-            guard.ui().set_br_list(0);
+            drop(guard);
+            on_nav(state, "browse");
         }
         ICON_MODSTORE => {
             AppState::apply_icon_state(&guard.ui(), ICON_MODSTORE, "modstore");
@@ -235,8 +575,9 @@ pub fn on_nav(state: &Arc<std::sync::Mutex<AppState>>, id: &str) {
         match id {
             "projects" | "new" => guard.ui().set_current_page(id.into()),
             "browse" => {
-                guard.ui().set_br_list(0);
-                guard.ui().set_current_page("browse".into());
+                let ui = guard.ui();
+                ui.set_br_list(0);
+                AppState::apply_icon_state(&ui, ICON_WORKSHOP, "browse");
             }
             "subscribed" => {
                 guard.ui().set_br_list(1);
@@ -265,6 +606,31 @@ pub fn on_nav(state: &Arc<std::sync::Mutex<AppState>>, id: &str) {
 /// everything is killed (Windows zombie case).
 pub fn start_game(state: &Arc<std::sync::Mutex<AppState>>, mode: &str) {
     poll_game_state(&mut state.lock().expect("state"));
+    {
+        let guard = state.lock().expect("state");
+        let ui = guard.ui();
+        ui.set_game_error_runtime(false);
+        ui.set_game_error("".into());
+        if guard.pack_apply_job.is_some() {
+            ui.set_game_error(l10n::get(&guard.lang, "Ui_Packs_Applying").into());
+            return;
+        }
+        if guard.browse_subscription_pending.is_some() {
+            ui.set_game_error(l10n::get(&guard.lang, "Ui_Browse_SubscriptionInProgress").into());
+            return;
+        }
+        if guard.browse_install_running {
+            ui.set_game_error(l10n::get(&guard.lang, "Ui_Browse_InstallInProgress").into());
+            return;
+        }
+    }
+    {
+        let guard = state.lock().expect("state");
+        if guard.ui().get_runtime_busy() && !guard.runtime_check_inflight {
+            guard.ui().set_game_error(l10n::get(&guard.lang, "Runtime_Installing").into());
+            return;
+        }
+    }
     let launch_mode = if mode == "mods" {
         greg_loader::launch::LaunchMode::Mods
     } else {
@@ -272,12 +638,18 @@ pub fn start_game(state: &Arc<std::sync::Mutex<AppState>>, mode: &str) {
         // an explicit choice through the separate With Mods button.
         greg_loader::launch::LaunchMode::Vanilla
     };
+    if mode == "mods" && state.lock().expect("state").local_import_job.is_some() {
+        return;
+    }
     // Refuse while our own session runs.
     // Bind first: a temporary guard in the `if let` scrutinee would live
     // through the whole body and deadlock on the re-lock below.
     let tracked_pid = tracked_game_pid(&mut state.lock().expect("state"));
-    if tracked_pid.is_some() {
-        AppState::append_log(state, "Game launch skipped: game process already running.");
+    if let Some(pid) = tracked_pid {
+        let guard = state.lock().expect("state");
+        guard
+            .ui()
+            .set_game_error(l10n::format(&guard.lang, "Game_AlreadyRunning", &[&pid]).into());
         return;
     }
     // Refuse while a stale game process lives (would disagree with Steam).
@@ -285,39 +657,63 @@ pub fn start_game(state: &Arc<std::sync::Mutex<AppState>>, mode: &str) {
     if !stale.is_empty() {
         AppState::append_log(state, "Game launch skipped: stale game process detected.");
         let mut guard = state.lock().expect("state");
-        set_game_ui(&mut guard, false, None);
+        set_game_ui(&mut guard, true, stale.first().copied());
+        guard
+            .ui()
+            .set_game_error(l10n::format(&guard.lang, "Game_StaleRunning", &[&stale[0]]).into());
         return;
     }
     // Detect the installation (explicit root or auto-detect).
-    let (game_root, exe) = {
+    let detected = {
         let guard = state.lock().expect("state");
         let root = game_root_of(&guard);
-        if root.as_os_str().is_empty() {
-            AppState::append_log(state, "Launch: game folder not found.");
-            return;
-        }
         let registry = greg_loader::game::GameAdapterRegistry::with_defaults();
-        match registry.detect(Some(&root)) {
+        match (!root.as_os_str().is_empty())
+            .then(|| registry.detect(Some(&root)))
+            .flatten()
+        {
             Some((adapter, installation)) => {
                 let plan = adapter.plan_launch(&installation.root_path, vec![]);
-                (
+                Some((
                     installation
                         .root_path
                         .canonicalize()
                         .unwrap_or(installation.root_path),
                     plan.executable,
-                )
+                ))
             }
-            None => {
-                AppState::append_log(state, "Launch: game installation not found.");
-                return;
-            }
+            None => None,
         }
     };
-    let Some(exe) = exe else {
-        AppState::append_log(state, "Launch: game executable not found.");
+    let Some((game_root, exe)) = detected else {
+        let guard = state.lock().expect("state");
+        guard
+            .ui()
+            .set_game_error(l10n::get(&guard.lang, "Game_InstallationMissing").into());
         return;
     };
+    let Some(exe) = exe else {
+        let guard = state.lock().expect("state");
+        guard
+            .ui()
+            .set_game_error(l10n::get(&guard.lang, "Game_ExecutableMissing").into());
+        return;
+    };
+    match greg_loader::runtime_install::recover_pending_runtime_install(&game_root) {
+        Ok(Some(backup)) => {
+            AppState::append_log(
+                state,
+                &format!("Interrupted runtime installation rolled back: {}", backup.display()),
+            );
+        }
+        Ok(None) => {}
+        Err(error) => {
+            let guard = state.lock().expect("state");
+            guard.log_line(&format!("Managed runtime recovery failed: {error}"));
+            show_runtime_launch_error(&guard, "Workspace_LoaderUnavailable");
+            return;
+        }
+    }
     if launch_mode == greg_loader::launch::LaunchMode::Mods {
         let melon_loader = greg_loader::installers::detect_melon_loader(&game_root);
         if !melon_loader.installed {
@@ -325,18 +721,18 @@ pub fn start_game(state: &Arc<std::sync::Mutex<AppState>>, mode: &str) {
             let message = l10n::get(&guard.lang, "Game_MelonLoaderMissing");
             guard.push_log(&message);
             guard.ui().set_game_text(message.into());
+            show_runtime_launch_error(&guard, "Game_MelonLoaderMissing");
             return;
         }
     }
     let base = state.lock().expect("state").workspace.root().to_path_buf();
     if launch_mode == greg_loader::launch::LaunchMode::Mods {
-        if let Err(_error) =
+        if let Err(error) =
             greg_loader::managed_runtime::validate_managed_runtime(&game_root, &base)
         {
             let guard = state.lock().expect("state");
-            let message = l10n::get(&guard.lang, "Workspace_LoaderUnavailable");
-            guard.log_line("Game launch failed.");
-            guard.ui().set_game_text(message.into());
+            guard.log_line(&format!("Managed runtime validation failed: {error}"));
+            show_runtime_launch_error(&guard, "Workspace_LoaderUnavailable");
             return;
         }
     }
@@ -351,7 +747,7 @@ pub fn start_game(state: &Arc<std::sync::Mutex<AppState>>, mode: &str) {
         Ok(session) => {
             let pid = session.pid();
             let mut guard = state.lock().expect("state");
-            AppState::append_log(state, "Game process started.");
+            guard.push_log("Game process started.");
             guard.game_session = Some(session);
             set_game_ui(&mut guard, true, Some(pid));
         }
@@ -359,8 +755,17 @@ pub fn start_game(state: &Arc<std::sync::Mutex<AppState>>, mode: &str) {
             AppState::append_log(state, "Game launch failed.");
             let mut guard = state.lock().expect("state");
             reconnect_steam(&mut guard);
+            guard
+                .ui()
+                .set_game_error(l10n::get(&guard.lang, "Game_LaunchFailed").into());
         }
     }
+}
+
+fn show_runtime_launch_error(state: &AppState, key: &str) {
+    let ui = state.ui();
+    ui.set_game_error_runtime(true);
+    ui.set_game_error(l10n::get(&state.lang, key).into());
 }
 
 /// Performs the dependency check once during manager startup.
@@ -404,7 +809,9 @@ pub fn check_melon_loader_on_start(state: &Arc<std::sync::Mutex<AppState>>) {
 /// session exists (the Windows zombie escape hatch). Restores a parked
 /// `Mods/` folder and reconnects Steamworks afterwards.
 pub fn stop_game(state: &Arc<std::sync::Mutex<AppState>>) {
-    if stop_tracked_session(state) {
+    let tracked = tracked_game_pid(&mut state.lock().expect("state"));
+    if tracked.is_some() {
+        stop_tracked_session(state);
         return;
     }
     stop_stale_processes(state);
@@ -424,11 +831,15 @@ fn stop_tracked_session(state: &Arc<std::sync::Mutex<AppState>>) -> bool {
             match guard.game_session.as_mut() {
                 Some(session) => match session.stop() {
                     Ok(_) => {
-                        AppState::append_log(state, &l10n::get(&guard.lang, "Game_Stopped"));
+                        let message = l10n::get(&guard.lang, "Game_Stopped");
+                        guard.push_log(&message);
                         true
                     }
                     Err(_) => {
-                        AppState::append_log(state, "Game stop failed.");
+                        guard.push_log("Game stop failed.");
+                        let ui = guard.ui();
+                        ui.set_game_error_runtime(false);
+                        ui.set_game_error(l10n::get(&guard.lang, "Game_StopFailed").into());
                         false
                     }
                 },
@@ -454,11 +865,31 @@ fn stop_stale_processes(state: &Arc<std::sync::Mutex<AppState>>) {
         AppState::append_log(state, "Stop: no game process running.");
         return;
     }
-    for pid in &stale {
+    let lang = state.lock().expect("state").lang.clone();
+    if rfd::MessageDialog::new()
+        .set_title(l10n::get(&lang, "Ui_Tip_StopGame"))
+        .set_description(l10n::get(&lang, "Game_StopExternalConfirm"))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        != rfd::MessageDialogResult::Yes
+    {
+        return;
+    }
+    let still_stale = greg_loader::launch::stale_game_pids();
+    for pid in stale.iter().filter(|pid| still_stale.contains(pid)) {
         match greg_platform::process::kill_tree(*pid) {
             Ok(()) => AppState::append_log(state, "Stopped stale game process."),
             Err(_) => AppState::append_log(state, "Could not stop stale game process."),
         }
+    }
+    let remaining = greg_loader::launch::stale_game_pids();
+    if let Some(pid) = remaining.first() {
+        let mut guard = state.lock().expect("state");
+        set_game_ui(&mut guard, true, Some(*pid));
+        let ui = guard.ui();
+        ui.set_game_error_runtime(false);
+        ui.set_game_error(l10n::get(&guard.lang, "Game_StopFailed").into());
+        return;
     }
     // A stale kill may have left vanilla-disabled files: restore when idle.
     let mut guard = state.lock().expect("state");
@@ -478,12 +909,15 @@ pub fn poll_game_state(state: &mut AppState) {
     };
     match event {
         greg_loader::launch::SessionEvent::ManagedFailed { reason } => {
-            let _detail = state
+            let detail = state
                 .game_session
                 .as_ref()
-                .and_then(|s| s.managed_error())
+                .and_then(|session| session.managed_error())
                 .unwrap_or(reason)
-                .to_string();
+                .to_owned();
+            if !state.ui().get_game_error_runtime() {
+                state.log_line(&format!("Managed startup verification failed: {detail}"));
+            }
             let still_running = state
                 .game_session
                 .as_mut()
@@ -497,9 +931,9 @@ pub fn poll_game_state(state: &mut AppState) {
                 reconnect_steam(state);
                 set_game_ui(state, false, None);
             }
-            state
-                .ui()
-                .set_game_text(l10n::get(&state.lang, "Workspace_LoaderUnavailable").into());
+            let message = l10n::format(&state.lang, "Runtime_LaunchUnconfirmed", &[&detail]);
+            state.ui().set_game_error_runtime(true);
+            state.ui().set_game_error(message.into());
         }
         greg_loader::launch::SessionEvent::Running => {
             let pid = state.game_session.as_ref().map(|s| s.pid()).unwrap_or(0);
@@ -564,11 +998,18 @@ fn game_running(state: &Arc<std::sync::Mutex<AppState>>) -> bool {
 
 /// Logs the stop-first guard message. Returns `true` when blocked.
 fn guard_game_running(state: &Arc<std::sync::Mutex<AppState>>) -> bool {
+    {
+        let guard = state.lock().expect("state");
+        if guard.pack_apply_job.is_some() {
+            guard.ui().set_local_status(l10n::get(&guard.lang, "Ui_Packs_Applying").into());
+            return true;
+        }
+    }
     if game_running(state) {
         let guard = state.lock().expect("state");
         let msg = l10n::get(&guard.lang, "Game_BlockedWhileRunning");
         guard.ui().set_local_status(msg.clone().into());
-        AppState::append_log(state, &msg);
+        guard.log_line(&msg);
         return true;
     }
     false
@@ -2036,6 +2477,9 @@ pub fn browse_go(state: &Arc<std::sync::Mutex<AppState>>, detail_id: Option<u64>
             .ok()
             .filter(|&id| greg_core::limits::is_usable_workshop_id(id))
     });
+    if target_id.is_none() {
+        guard.ui().set_br_has_detail(false);
+    }
     let mut page = guard.ui().get_br_page();
     if page < 1 {
         page = 1;
@@ -2095,6 +2539,9 @@ pub fn browse_filter_changed(state: &Arc<std::sync::Mutex<AppState>>) {
 /// Cancels the browse job.
 pub fn browse_cancel(state: &Arc<std::sync::Mutex<AppState>>) {
     let guard = state.lock().expect("state");
+    if guard.browse_subscription_pending.is_some() {
+        return;
+    }
     if let Some(job) = guard.browse_job.as_ref() {
         job.cancel();
     }
@@ -2124,91 +2571,311 @@ pub fn browse_page(state: &Arc<std::sync::Mutex<AppState>>, delta: i32) {
 
 /// Toggles subscription for the open detail.
 pub fn browse_subscribe_toggle(state: &Arc<std::sync::Mutex<AppState>>) {
-    let (id, subscribed) = {
-        let guard = state.lock().expect("state");
-        (guard.browse_detail_id, guard.ui().get_br_d_subscribed())
+    if guard_game_running(state) {
+        return;
+    }
+    let mut guard = state.lock().expect("state");
+    if guard.browse_job.is_some() || guard.pack_apply_job.is_some() {
+        return;
+    }
+    let Some(id) = guard.browse_detail_id else {
+        return;
     };
-    let Some(id) = id else { return };
-    let guard = state.lock().expect("state");
-    let result = if subscribed {
-        guard.steam.unsubscribe(id)
-    } else {
-        guard.steam.subscribe(id)
-    };
-    match result {
-        Ok(()) => {
-            guard.log_line("Workshop subscription changed.");
-            drop(guard);
-            browse_go(state, Some(id));
+    let ui = guard.ui();
+    let subscribe = !ui.get_br_d_subscribed();
+    let steam = Arc::clone(&guard.steam);
+    let workspace = guard.workspace.root().to_path_buf();
+    guard.browse_subscription_pending = Some(subscribe);
+    ui.set_br_subscription_pending(true);
+    ui.set_br_busy(true);
+    ui.set_br_status(l10n::get(&guard.lang, "Ui_Browse_SubscriptionInProgress").into());
+    guard.browse_job = Some(JobHandle::spawn(move |_| {
+        let result = if subscribe {
+            steam.subscribe(id).map_err(|error| error.to_string())
+        } else {
+            unsubscribe_workshop(&steam, &workspace, id).map_err(|error| error.to_string())
+        };
+        match result {
+            Ok(()) => JobOutcome { success: true, message: String::new() },
+            Err(message) => JobOutcome { success: false, message },
         }
-        Err(_) => guard.log_line("Workshop subscription change failed."),
+    }));
+}
+
+fn unsubscribe_workshop(
+    steam: &greg_steam::service::WorkshopService,
+    workspace: &Path,
+    id: u64,
+) -> greg_loader::error::Result<()> {
+    greg_loader::sync::unsubscribe_managed_item(id, workspace, || {
+        steam
+            .unsubscribe(id)
+            .map_err(|error| greg_loader::error::LoaderError::Other(error.to_string()))
+    })
+}
+
+/// Mark a Workshop ID for installation without switching the open detail.
+pub fn browse_toggle_selection(state: &Arc<std::sync::Mutex<AppState>>, id: &str) {
+    let Ok(id) = id.parse::<u64>() else { return };
+    let mut guard = state.lock().expect("state");
+    if guard.browse_job.is_some() {
+        return;
+    }
+    if let Some(index) = guard
+        .browse_selection
+        .iter()
+        .position(|(item, _)| *item == id)
+    {
+        guard.browse_selection.remove(index);
+    } else if let Some(item) = guard
+        .browse_items
+        .iter()
+        .find(|(item, _)| *item == id)
+        .cloned()
+    {
+        guard.browse_selection.push(item);
+    }
+    refresh_browse_selection(&guard);
+}
+
+pub fn browse_clear_selection(state: &Arc<std::sync::Mutex<AppState>>) {
+    let mut guard = state.lock().expect("state");
+    if guard.browse_job.is_none() {
+        guard.browse_selection.clear();
+        refresh_browse_selection(&guard);
     }
 }
 
-/// Review a managed install independently of the authoring-project import.
-pub fn browse_review_install(state: &Arc<std::sync::Mutex<AppState>>) {
-    let guard = state.lock().expect("state");
-    if guard.browse_job.is_some() || guard.browse_detail_id.is_none() {
+fn refresh_browse_selection(state: &AppState) {
+    let ui = state.ui();
+    ui.set_br_selection_count(state.browse_selection.len() as i32);
+    let model = ui.get_br_items();
+    for (index, mut row) in model.iter().enumerate() {
+        let checked = row.id.parse().is_ok_and(|id| browse_is_checked(state, id));
+        if row.checked != checked {
+            row.checked = checked;
+            model.set_row_data(index, row);
+        }
+    }
+}
+
+fn browse_is_checked(state: &AppState, id: u64) -> bool {
+    state.browse_selection.iter().any(|(item, _)| *item == id)
+}
+
+fn show_browse_install_review(state: &mut AppState, items: Vec<(u64, String)>) {
+    if state.browse_job.is_some() || items.is_empty() {
         return;
     }
-    guard.ui().set_managed_install_target(
-        guard
+    let ui = state.ui();
+    ui.set_managed_install_target(
+        state
             .workspace
             .game_modding_dir()
             .to_string_lossy()
             .into_owned()
             .into(),
     );
-    guard.ui().set_show_managed_install_modal(true);
+    ui.set_managed_install_items(model_of_strings(
+        &items
+            .iter()
+            .map(|(id, title)| format!("{title} · #{id}"))
+            .collect::<Vec<_>>(),
+    ));
+    state.browse_install_review = Some((state.workspace.root().to_path_buf(), items));
+    ui.set_show_managed_install_modal(true);
 }
 
-/// Download to Steam's cache and atomically import into the manager base.
+/// Review just the open detail, independently of the checked selection.
+pub fn browse_review_install(state: &Arc<std::sync::Mutex<AppState>>) {
+    let mut guard = state.lock().expect("state");
+    if let Some(id) = guard.browse_detail_id {
+        let title = guard.ui().get_br_d_title().to_string();
+        show_browse_install_review(&mut guard, vec![(id, title)]);
+    }
+}
+
+pub fn browse_review_selected(state: &Arc<std::sync::Mutex<AppState>>) {
+    let mut guard = state.lock().expect("state");
+    let selected = guard.browse_selection.clone();
+    show_browse_install_review(&mut guard, selected);
+}
+
+pub fn browse_review_row(state: &Arc<std::sync::Mutex<AppState>>, id: &str) {
+    let Ok(id) = id.parse::<u64>() else { return };
+    let mut guard = state.lock().expect("state");
+    if let Some(item) = guard
+        .browse_items
+        .iter()
+        .find(|(item, _)| *item == id)
+        .cloned()
+    {
+        show_browse_install_review(&mut guard, vec![item]);
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum WorkshopInstallStatus {
+    Installed(String),
+    Failed(String),
+    Cancelled,
+    GameRunning,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkshopInstallResult {
+    id: u64,
+    title: String,
+    status: WorkshopInstallStatus,
+}
+
+fn install_workshop_items(
+    base: &Path,
+    items: Vec<(u64, String)>,
+    cancel: &std::sync::atomic::AtomicBool,
+    game_running: impl Fn() -> bool,
+    mut download: impl FnMut(u64) -> Result<PathBuf, String>,
+    progress: impl Fn(usize, usize, &str),
+) -> Vec<WorkshopInstallResult> {
+    use WorkshopInstallStatus as Status;
+    let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let total = items.len();
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, title))| {
+            let status = (|| {
+                if cancelled() {
+                    return Status::Cancelled;
+                }
+                if game_running() {
+                    return Status::GameRunning;
+                }
+                progress(index + 1, total, &title);
+                let download = download(id);
+                if cancelled() {
+                    return Status::Cancelled;
+                }
+                let source = match download {
+                    Ok(source) => source,
+                    Err(error) => return Status::Failed(error),
+                };
+                if game_running() {
+                    return Status::GameRunning;
+                }
+                let outcome = greg_loader::sync::sync_managed_item(id, &source, base);
+                match outcome.path.filter(|_| outcome.success) {
+                    Some(path) => Status::Installed(path.display().to_string()),
+                    None => Status::Failed(outcome.error.unwrap_or_default()),
+                }
+            })();
+            WorkshopInstallResult { id, title, status }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn workshop_batch_continues_after_an_error_and_leaves_cancelled_items_uninstalled() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use WorkshopInstallStatus as Status;
+
+    let fixture = std::env::temp_dir().join(new_request_id());
+    let source = fixture.join("steam-cache");
+    let base = fixture.join("manager");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("Example.dll"), b"fixture payload").unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut downloads = Vec::new();
+    let results = install_workshop_items(
+        &base,
+        (1..=5).map(|id| (id, format!("Mod {id}"))).collect(),
+        &cancel,
+        || false,
+        |id| {
+            downloads.push(id);
+            if id == 2 {
+                return Err("download failed".into());
+            }
+            if id == 4 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(source.clone())
+        },
+        |_, _, _| {},
+    );
+    assert_eq!(downloads, [1, 2, 3, 4]);
+    assert!(matches!(results[0].status, Status::Installed(_)));
+    assert!(matches!(results[1].status, Status::Failed(_)));
+    assert!(matches!(results[2].status, Status::Installed(_)));
+    assert!(matches!(results[3].status, Status::Cancelled));
+    assert!(matches!(results[4].status, Status::Cancelled));
+    assert!(base.join("GameModding/Mods/1/Example.dll").is_file());
+    assert!(base.join("GameModding/Mods/3/Example.dll").is_file());
+    assert!(!base.join("GameModding/Mods/4").exists());
+    assert!(source.join("Example.dll").is_file());
+    std::fs::remove_dir_all(fixture).unwrap();
+}
+
+/// Download each reviewed item into Steam's cache, then import it into GameModding.
 pub fn browse_install(state: &Arc<std::sync::Mutex<AppState>>) {
+    let review = {
+        let mut guard = state.lock().expect("state");
+        if guard.browse_job.is_some() || !guard.ui().get_show_managed_install_modal() {
+            return;
+        }
+        guard.ui().set_show_managed_install_modal(false);
+        guard.browse_install_review.take()
+    };
+    let Some((base, items)) = review else { return };
     if guard_game_running(state) {
+        let ui = state.lock().expect("state").ui();
+        ui.set_br_status(ui.get_local_status());
         return;
     }
     let mut guard = state.lock().expect("state");
-    if guard.browse_job.is_some() {
+    if guard.workspace.root() != base {
+        let ui = guard.ui();
+        ui.set_br_status(l10n::get(&guard.lang, "Ui_Browse_WorkspaceChanged").into());
         return;
     }
-    let Some(id) = guard.browse_detail_id else {
-        return;
-    };
     let backend = Arc::clone(&guard.backend);
-    let base = guard.workspace.root().to_path_buf();
-    guard.ui().set_show_managed_install_modal(false);
-    guard.ui().set_br_busy(true);
-    guard
-        .ui()
-        .set_br_status(l10n::get(&guard.lang, "Working").into());
+    let lang = guard.lang.clone();
+    let ui = guard.ui();
+    ui.set_br_busy(true);
+    ui.set_br_installed_items(0);
+    ui.set_br_install_results(model_of_strings(&[]));
+    ui.set_br_status(l10n::get(&lang, "Working").into());
+    guard.browse_install_running = true;
     guard.browse_job = Some(JobHandle::spawn(move |sink| {
-        let cancel = sink.cancelled().clone();
-        let source = match backend.download(id, &|p| sink.progress(p), &cancel) {
-            Ok(source) => source,
-            Err(error) => {
-                return JobOutcome {
-                    success: false,
-                    message: error.to_string(),
-                }
-            }
-        };
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return JobOutcome {
-                success: false,
-                message: "Cancelled".into(),
-            };
-        }
-        let outcome = greg_loader::sync::sync_managed_item(id, &source, &base);
-        match outcome.path.filter(|_| outcome.success) {
-            Some(path) => JobOutcome {
-                success: true,
-                message: format!("MANAGED:{}", path.display()),
+        let cancel = sink.cancelled();
+        let results = install_workshop_items(
+            &base,
+            items,
+            cancel,
+            greg_loader::launch::any_game_process_running,
+            |id| {
+                backend
+                    .download(id, &|_| {}, cancel)
+                    .map_err(|error| error.to_string())
             },
-            None => JobOutcome {
+            |index, total, title| {
+                sink.status(l10n::format(
+                    &lang,
+                    "Ui_Browse_InstallingItem",
+                    &[&index, &total, &title],
+                ))
+            },
+        );
+        match serde_json::to_string(&results) {
+            Ok(payload) => JobOutcome {
+                success: true,
+                message: format!("BATCH:{payload}"),
+            },
+            Err(error) => JobOutcome {
                 success: false,
-                message: outcome
-                    .error
-                    .unwrap_or_else(|| "Managed import failed".into()),
+                message: error.to_string(),
             },
         }
     }));
@@ -2231,6 +2898,7 @@ pub fn browse_import(state: &Arc<std::sync::Mutex<AppState>>) {
     if guard.browse_job.is_some() {
         return;
     }
+    guard.ui().set_br_busy(true);
     let job = JobHandle::spawn(move |sink| {
         let cancel = sink.cancelled().clone();
         let outcome = steam.import_to_workspace(
@@ -2249,40 +2917,86 @@ pub fn browse_import(state: &Arc<std::sync::Mutex<AppState>>) {
     guard.browse_job = Some(job);
 }
 
-fn drain_browse(state: &mut AppState) {
-    let mut done: Option<JobOutcome> = None;
-    let mut finished = false;
-    let messages = match state.browse_job.as_mut() {
-        Some(job) => {
-            let messages = job.drain();
-            finished = job.is_finished();
-            messages
-        }
-        None => Vec::new(),
-    };
-    for msg in messages {
-        if let JobMessage::Done(outcome) = msg {
-            done = Some(outcome);
-        }
-    }
-    let Some(outcome) = done else {
-        if finished {
-            state.browse_job = None;
-            state.ui().set_br_busy(false);
-        }
-        return;
-    };
-    state.browse_job = None;
-    state.ui().set_br_busy(false);
-    if !outcome.success {
-        state.ui().set_br_status(outcome.message.into());
-        return;
-    }
-    if let Some(path) = outcome.message.strip_prefix("MANAGED:") {
-        state
-            .ui()
-            .set_br_status(l10n::format(&state.lang, "Workspace_InstallDone", &[&path]).into());
+fn show_workshop_install_results(state: &mut AppState, results: Vec<WorkshopInstallResult>) {
+    use WorkshopInstallStatus as Status;
+    let mut installed = 0;
+    let rows = results
+        .iter()
+        .map(|result| {
+            let status = match &result.status {
+                Status::Installed(path) => {
+                    installed += 1;
+                    state.browse_selection.retain(|(id, _)| *id != result.id);
+                    l10n::format(&state.lang, "Workspace_InstallDone", &[path])
+                }
+                Status::Failed(error) if error.is_empty() => {
+                    l10n::get(&state.lang, "Ui_Browse_InstallFailed")
+                }
+                Status::Failed(error) => {
+                    l10n::format(&state.lang, "Ui_Browse_InstallError", &[error])
+                }
+                Status::Cancelled => l10n::get(&state.lang, "Ui_Browse_InstallCancelled"),
+                Status::GameRunning => l10n::get(&state.lang, "Game_BlockedWhileRunning"),
+            };
+            format!("{} · #{} — {status}", result.title, result.id)
+        })
+        .collect::<Vec<_>>();
+    refresh_browse_selection(state);
+    let ui = state.ui();
+    ui.set_br_installed_items(installed);
+    ui.set_br_install_results(model_of_strings(&rows));
+    ui.set_br_status(
+        l10n::format(
+            &state.lang,
+            "Ui_Browse_InstallSummary",
+            &[&installed, &results.len()],
+        )
+        .into(),
+    );
+    if installed > 0 && is_local_page(state) {
         local_refresh(state);
+    }
+}
+
+fn drain_browse(state: &mut AppState) {
+    let ui = state.ui();
+    let Some(job) = state.browse_job.as_mut() else {
+        return;
+    };
+    let mut done = None;
+    for message in job.drain() {
+        match message {
+            JobMessage::Status(status) => ui.set_br_status(status.into()),
+            JobMessage::Done(outcome) => done = Some(outcome),
+            _ => {}
+        }
+    }
+    let Some(outcome) = done else { return };
+    state.browse_job = None;
+    state.browse_install_running = false;
+    ui.set_br_busy(false);
+    if let Some(subscribed) = state.browse_subscription_pending.take() {
+        ui.set_br_subscription_pending(false);
+        if outcome.success {
+            ui.set_br_d_subscribed(subscribed);
+            ui.set_br_status("".into());
+            state.log_line("Workshop subscription changed.");
+            local_refresh(state);
+        } else {
+            state.log_line(&format!("Workshop subscription change failed: {}", outcome.message));
+            ui.set_br_status(outcome.message.into());
+        }
+        return;
+    }
+    if !outcome.success {
+        ui.set_br_status(outcome.message.into());
+        return;
+    }
+    if let Some(payload) = outcome.message.strip_prefix("BATCH:") {
+        match serde_json::from_str::<Vec<WorkshopInstallResult>>(payload) {
+            Ok(results) => show_workshop_install_results(state, results),
+            Err(error) => ui.set_br_status(error.to_string().into()),
+        }
         return;
     }
     if let Some(payload) = outcome.message.strip_prefix("FULL:") {
@@ -2290,6 +3004,7 @@ fn drain_browse(state: &mut AppState) {
             Ok(detail) => {
                 let id_str = detail.published_file_id.to_string();
                 state.browse_detail_id = Some(detail.published_file_id);
+                state.ui().set_br_selected(id_str.as_str().into());
                 state.ui().set_br_has_detail(true);
                 state.ui().set_br_d_title(detail.title.clone().into());
                 let author = if detail.owner_name.trim().is_empty() {
@@ -2352,6 +3067,7 @@ fn drain_browse(state: &mut AppState) {
                     let row = BrowseRow {
                         id: id_str.into(),
                         title: detail.title.into(),
+                        checked: browse_is_checked(state, detail.published_file_id),
                         score: format!("{:.1} / 5", detail.score).into(),
                         thumb: thumb_of(cached_preview.as_deref()),
                     };
@@ -2396,6 +3112,7 @@ fn drain_browse(state: &mut AppState) {
                     .map(|i| BrowseRow {
                         id: i.published_file_id.to_string().into(),
                         title: i.title.into(),
+                        checked: browse_is_checked(state, i.published_file_id),
                         score: format!("{:.1} / 5", i.score).into(),
                         thumb: thumb_of(
                             state
@@ -2433,7 +3150,6 @@ pub fn store_refresh(state: &Arc<std::sync::Mutex<AppState>>) {
     let urls = store_base_urls(&guard);
     let token = guard.session.as_ref().map(|s| s.access_token.clone());
     let rt = guard.runtime.handle().clone();
-    guard.ui().set_br_busy(false);
     guard.ui().set_st_busy(true);
     guard.ui().set_st_status("Loading catalog…".into());
     let job = JobHandle::spawn(move |sink| {
@@ -2752,9 +3468,10 @@ fn request_local_scan(state: &mut AppState, force: bool) {
     };
     state
         .ui()
-        .set_local_title(l10n::get(&state.lang, title_key).to_uppercase().into());
+        .set_local_title(l10n::get(&state.lang, title_key).into());
     let same_cache = state.local_cache_kind == Some(kind) && state.local_cache_root == root;
     if !same_cache {
+        state.ui().set_local_loading(true);
         state.local_entries.clear();
         LOCAL_ROWS.with(|cache| *cache.borrow_mut() = LocalRows::default());
         state.local_sig.clear();
@@ -2804,6 +3521,7 @@ fn finish_local_scan(
         && root == state.workspace.game_modding_dir()
         && kind == local_kind_of(state)
     {
+        state.ui().set_local_loading(false);
         state.local_sig = signature;
         if let Some(entries) = entries {
             let rows = entries
@@ -2841,28 +3559,36 @@ fn finish_local_scan(
 /// lookups or thumbnail reads occur on a keystroke. Stable row indices continue
 /// to address the full local entry cache for toggle/remove actions.
 pub fn local_filter_changed(state: &mut AppState) {
-    let query = state.ui().get_local_search().to_string().to_lowercase();
-    let mut active = Vec::new();
-    let mut inactive = Vec::new();
+    let ui = state.ui();
+    let query = ui.get_local_search().trim().to_lowercase();
+    let filter = ui.get_local_status_filter();
+    let mut visible = Vec::new();
+    let mut n_active = 0;
+    let mut n_inactive = 0;
     LOCAL_ROWS.with(|cache| {
         let cache = cache.borrow();
         if cache.root != state.local_cache_root || cache.kind != state.local_cache_kind {
             return;
         }
         for row in &cache.rows {
-            if !query.is_empty() && !row.name.to_lowercase().contains(&query) {
+            if row.enabled {
+                n_active += 1;
+            } else {
+                n_inactive += 1;
+            }
+            if (filter == 1 && !row.enabled) || (filter == 2 && row.enabled) {
                 continue;
             }
-            if row.enabled {
-                active.push(row.clone());
-            } else {
-                inactive.push(row.clone());
+            if query.is_empty()
+                || row.name.to_lowercase().contains(&query)
+                || row.detail.to_lowercase().contains(&query)
+            {
+                visible.push(row.clone());
             }
         }
     });
-    let (n_active, n_inactive) = (active.len(), inactive.len());
-    state.ui().set_local_active_rows(model_of_rows(active));
-    state.ui().set_local_inactive_rows(model_of_rows(inactive));
+    ui.set_local_total(n_active + n_inactive);
+    ui.set_local_rows(model_of_rows(visible));
     let root = state.workspace.game_modding_dir();
     let summary = l10n::format(
         &state.lang,
@@ -2950,6 +3676,108 @@ pub fn local_open_folder(state: &Arc<std::sync::Mutex<AppState>>) {
         greg_loader::local_content::LocalContentKind::Libs => guard.workspace.userlibs_dir(),
     };
     let _ = greg_platform::process::open_folder(&dir);
+}
+
+pub fn local_import(state: &Arc<std::sync::Mutex<AppState>>, folder: bool) {
+    use greg_loader::{local_content, sync};
+
+    if guard_game_running(state) {
+        return;
+    }
+    let (kind, root, mut dialog) = {
+        let guard = state.lock().expect("state");
+        if guard.local_import_job.is_some() {
+            return;
+        }
+        let kind = local_kind_of(&guard);
+        let root = guard.workspace.game_modding_dir();
+        let mut dialog = rfd::FileDialog::new().set_title(l10n::get(
+            &guard.lang,
+            if folder {
+                "Ui_Local_AddFolder"
+            } else {
+                "Ui_Local_AddFiles"
+            },
+        ));
+        let game_root = game_root_of(&guard);
+        if !game_root.as_os_str().is_empty() {
+            if let Some(dir) = local_content::folders(&game_root, kind)
+                .into_iter()
+                .find(|dir| dir.is_dir())
+            {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+        (kind, root, dialog)
+    };
+    let sources = if folder {
+        dialog.pick_folder().map(|path| vec![path])
+    } else {
+        if kind != local_content::LocalContentKind::Libs {
+            dialog = dialog.add_filter("DLL / ZIP", &["dll", "disabled", "zip"]);
+        }
+        dialog.pick_files()
+    };
+    let Some(sources) = sources.filter(|files| !files.is_empty()) else {
+        return;
+    };
+    if guard_game_running(state) {
+        return;
+    }
+    let mut guard = state.lock().expect("state");
+    if guard.local_import_job.is_some() || guard.workspace.game_modding_dir() != root {
+        return;
+    }
+    let ui = guard.ui();
+    ui.set_local_import_busy(true);
+    ui.set_local_import_status(l10n::get(&guard.lang, "Ui_Local_ImportBusy").into());
+    let lang = guard.lang.clone();
+    guard.local_import_job = Some(JobHandle::spawn(move |sink| {
+        let total = sources.len();
+        let mut added = 0;
+        let mut first_error = None;
+        for source in sources {
+            match sync::import_local_content(&root, kind, &source) {
+                Ok(path) => {
+                    added += 1;
+                    sink.log(format!("Added local content: {}", path.display()));
+                }
+                Err(error) => {
+                    sink.log(format!("Could not add {}: {error}", source.display()));
+                    first_error.get_or_insert_with(|| error.to_string());
+                }
+            }
+        }
+        let mut message = l10n::format(&lang, "Ui_Local_ImportDone", &[&added, &total]);
+        if let Some(error) = first_error {
+            message.push_str(&format!(" {error}"));
+        }
+        JobOutcome {
+            success: added == total,
+            message,
+        }
+    }));
+}
+
+fn drain_local_import(state: &mut AppState) {
+    let Some(job) = &mut state.local_import_job else {
+        return;
+    };
+    for message in job.drain() {
+        match message {
+            JobMessage::Log(line) => state.push_log(&line),
+            JobMessage::Done(outcome) => {
+                state.local_import_job = None;
+                let ui = state.ui();
+                ui.set_local_import_busy(false);
+                ui.set_local_import_status(outcome.message.into());
+                if is_local_page(state) {
+                    local_refresh(state);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Rebuilds the `lib-catalog` model for the "Install Libraries" modal.
@@ -4446,19 +5274,37 @@ pub fn packs_add_file(state: &Arc<std::sync::Mutex<AppState>>) {
         .and_then(|n| n.to_str())
         .unwrap_or("?")
         .to_string();
-    let mod_type = if path.to_string_lossy().to_lowercase().contains("plugin") {
-        "MelonloaderPlugin"
-    } else {
-        "DataCenterMod"
-    };
+    use greg_core::models::ProjectContentKind;
     let mut guard = state.lock().expect("state");
+    let managed_root = guard.workspace.game_modding_dir();
+    let (local_path, kind) = match path.strip_prefix(&managed_root) {
+        Ok(relative) => {
+            let category = relative.iter().next().and_then(|part| part.to_str()).unwrap_or("");
+            let kind = [ProjectContentKind::MelonloaderPlugin, ProjectContentKind::Userlib]
+                .into_iter()
+                .find(|kind| category.eq_ignore_ascii_case(kind.installation_dir()))
+                .unwrap_or(ProjectContentKind::DataCenterMod);
+            let portable = relative.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/");
+            (portable, kind)
+        }
+        Err(_) => {
+            let kind = if path.to_string_lossy().to_lowercase().contains("plugin") {
+                ProjectContentKind::MelonloaderPlugin
+            } else {
+                ProjectContentKind::DataCenterMod
+            };
+            (path.to_string_lossy().into_owned(), kind)
+        }
+    };
+    let workshop_id = greg_loader::sync::workshop_item_for_file(&managed_root, &path);
     guard.pack_service.add_item(
         &pack_id,
         greg_core::models::ModCollectionEntry {
             title: name,
-            source_name: "Local file".into(),
-            mod_type: mod_type.into(),
-            local_path: Some(path.to_string_lossy().to_string()),
+            published_file_id: workshop_id.unwrap_or_default(),
+            source_name: if workshop_id.is_some() { "Steam Workshop" } else { "Local file" }.into(),
+            mod_type: kind.name().into(),
+            local_path: workshop_id.is_none().then_some(local_path),
             ..Default::default()
         },
     );
@@ -4549,8 +5395,23 @@ pub fn packs_apply(state: &Arc<std::sync::Mutex<AppState>>, _index: i32) {
     if guard_game_running(state) {
         return;
     }
-    let (pack, game_root, steam) = {
-        let guard = state.lock().expect("state");
+    let mut guard = state.lock().expect("state");
+    if guard.pack_apply_job.is_some() {
+        return;
+    }
+    let (pack, game_root, workspace, steam) = {
+        if guard.browse_install_running || guard.local_import_job.is_some() {
+            guard.ui().set_pack_status(
+                l10n::get(&guard.lang, "Ui_Browse_InstallInProgress").into(),
+            );
+            return;
+        }
+        if guard.browse_subscription_pending.is_some() {
+            guard.ui().set_pack_status(
+                l10n::get(&guard.lang, "Ui_Browse_SubscriptionInProgress").into(),
+            );
+            return;
+        }
         let Some(id) = guard.selected_pack.clone() else {
             return;
         };
@@ -4560,46 +5421,74 @@ pub fn packs_apply(state: &Arc<std::sync::Mutex<AppState>>, _index: i32) {
         (
             pack,
             guard.workspace.game_modding_dir(),
+            guard.workspace.root().to_path_buf(),
             Arc::clone(&guard.steam),
         )
     };
-    let steam_available = matches!(
-        steam.status(),
-        greg_steam::backend::BackendStatus::Available { .. }
-    );
-    // Sync Steam calls are quick local IPC; unavailable backends are passed
-    // as `None` so workshop entries land in `skipped_no_steam`.
-    let subscribe_steam = Arc::clone(&steam);
-    let unsubscribe_steam = Arc::clone(&steam);
-    let subscribe = move |id: u64| subscribe_steam.subscribe(id).map_err(|e| e.to_string());
-    let unsubscribe = move |id: u64| unsubscribe_steam.unsubscribe(id).map_err(|e| e.to_string());
-    let (sub, unsub): (WorkshopLink<'_>, WorkshopLink<'_>) = if steam_available {
-        (Some(&subscribe), Some(&unsubscribe))
-    } else {
-        (None, None)
-    };
-    let report = greg_loader::packs::apply_pack(&pack, &game_root, sub, unsub);
-    let summary = match report {
-        Ok(report) => {
-            for _error in &report.errors {
-                AppState::append_log(state, "Pack apply failed.");
+    guard.ui().set_pack_status(l10n::get(&guard.lang, "Ui_Packs_Applying").into());
+    let backend = Arc::clone(&guard.backend);
+    guard.pack_apply_job = Some(JobHandle::spawn(move |sink| {
+        let steam_available = matches!(
+            steam.status(),
+            greg_steam::backend::BackendStatus::Available { .. }
+        );
+        let check_running = || {
+            if sink.cancelled().load(std::sync::atomic::Ordering::Relaxed) {
+                Err("Pack installation cancelled.".to_string())
+            } else if greg_loader::launch::any_game_process_running() {
+                Err("The game started during pack installation.".to_string())
+            } else {
+                Ok(())
             }
-            AppState::append_log(state, "Pack apply completed.");
-            report.summary()
+        };
+        let subscribe = |id| {
+            steam.subscribe(id).map_err(|error| error.to_string())?;
+            let source = backend.download(id, &|_| {}, sink.cancelled())
+                .map_err(|error| error.to_string())?;
+            check_running()?;
+            let outcome = greg_loader::sync::sync_managed_item(id, &source, &workspace);
+            if outcome.success {
+                Ok(())
+            } else {
+                Err(outcome.error.unwrap_or_default())
+            }
+        };
+        let unsubscribe = |id| unsubscribe_workshop(&steam, &workspace, id).map_err(|e| e.to_string());
+        let (sub, unsub): (WorkshopLink<'_>, WorkshopLink<'_>) = if steam_available {
+            (Some(&subscribe), Some(&unsubscribe))
+        } else {
+            (None, None)
+        };
+        match greg_loader::packs::apply_pack_while(&pack, &game_root, sub, unsub, check_running) {
+            Ok(report) => {
+                for error in &report.errors {
+                    sink.log(format!("Pack apply failed: {error}"));
+                }
+                JobOutcome { success: report.errors.is_empty(), message: report.summary() }
+            }
+            Err(error) => {
+                JobOutcome { success: false, message: format!("Apply failed: {error}") }
+            }
         }
-        Err(e) => {
-            AppState::append_log(state, "Pack apply failed.");
-            format!("Apply failed: {e}")
-        }
+    }));
+}
+
+fn drain_pack_apply(state: &mut AppState) {
+    let Some(job) = state.pack_apply_job.as_mut() else {
+        return;
     };
-    let guard = state.lock().expect("state");
-    guard.ui().set_pack_status(summary.into());
-    drop(guard);
-    // Local states may have changed — refresh dependent pages.
-    {
-        let mut guard = state.lock().expect("state");
-        refresh_projects(&mut guard);
-        local_refresh(&mut guard);
+    for event in job.drain() {
+        match event {
+            JobMessage::Log(line) => state.log_line(&line),
+            JobMessage::Done(outcome) => {
+                state.pack_apply_job = None;
+                state.log_line(&outcome.message);
+                state.ui().set_pack_status(outcome.message.into());
+                refresh_projects(state);
+                local_refresh(state);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -4756,6 +5645,7 @@ pub fn settings_confirm_workspace(state: &Arc<std::sync::Mutex<AppState>>) {
         || guard.store_job.is_some()
         || guard.lib_job.is_some()
         || guard.plugin_job.is_some()
+        || guard.local_import_job.is_some()
         || guard.sync_job.is_some()
         || guard.build_job.is_some()
     {
@@ -4928,12 +5818,21 @@ pub fn apply_ui_translations(state: &mut AppState) {
         tr.set_local_install_plugins(t("Ui_Local_InstallPlugins"));
         tr.set_local_rescan(t("Ui_Local_Rescan"));
         tr.set_local_open_folder(t("Ui_Local_OpenFolder"));
+        tr.set_local_add_files(t("Ui_Local_AddFiles"));
+        tr.set_local_add_folder(t("Ui_Local_AddFolder"));
         tr.set_local_active_section(t("Ui_Local_ActiveSection"));
         tr.set_local_disabled_section(t("Ui_Local_DisabledSection"));
-        tr.set_local_no_active(t("Ui_Local_NoActive"));
-        tr.set_local_no_disabled(t("Ui_Local_NoDisabled"));
         tr.set_local_disable(t("Ui_Local_Disable"));
         tr.set_local_enable(t("Ui_Local_Enable"));
+        tr.set_local_all(t("Ui_Local_All"));
+        tr.set_local_browse_workshop(t("Ui_Local_BrowseWorkshop"));
+        tr.set_local_clear_filters(t("Ui_Local_ClearFilters"));
+        tr.set_local_empty(t("Ui_Local_Empty"));
+        tr.set_local_empty_help(t("Ui_Local_EmptyHelp"));
+        tr.set_local_filter_status(t("Ui_Local_FilterStatus"));
+        tr.set_local_game_running(t("Ui_Local_GameRunning"));
+        tr.set_local_no_matches(t("Ui_Local_NoMatches"));
+        tr.set_local_scanning(t("Ui_Local_Scanning"));
         tr.set_local_remove(t("Ui_Local_Remove"));
 
         // Packs & Collections Page
@@ -4991,6 +5890,14 @@ pub fn apply_ui_translations(state: &mut AppState) {
 
         // Browse Workshop Page
         tr.set_browse_title(t("Ui_Browse_Title"));
+        tr.set_browse_back_results(t("Ui_Browse_BackResults"));
+        tr.set_browse_clear_selection(t("Ui_Browse_ClearSelection"));
+        tr.set_browse_install_results(t("Ui_Browse_InstallResults"));
+        tr.set_browse_open_installed(t("Ui_Browse_OpenInstalled"));
+        tr.set_browse_no_results(t("Ui_Browse_NoResults"));
+        tr.set_browse_review_selected(t("Ui_Browse_ReviewSelected"));
+        tr.set_browse_select_for_install(t("Ui_Browse_SelectForInstall"));
+        tr.set_browse_selected_count(t("Ui_Browse_SelectedCount"));
         tr.set_browse_search_placeholder(t("Ui_Browse_SearchPlaceholder"));
         tr.set_browse_tag(t("Ui_Browse_Tag"));
         tr.set_browse_tag_placeholder(t("Ui_Browse_TagPlaceholder"));
@@ -5028,6 +5935,16 @@ pub fn apply_ui_translations(state: &mut AppState) {
         tr.set_settings_section_support(t("Ui_Settings_SectionSupport"));
         tr.set_settings_language(t("Ui_Settings_Language"));
         tr.set_managed_install_title(t("Workspace_InstallTitle"));
+        tr.set_runtime_setup_title(t("Runtime_Title"));
+        tr.set_runtime_setup_description(t("Runtime_Description"));
+        tr.set_runtime_setup_current(t("Runtime_Current"));
+        tr.set_runtime_setup_game_folder(t("Runtime_GameFolder"));
+        tr.set_runtime_setup_loader(t("Runtime_Loader"));
+        tr.set_runtime_setup_development(t("Runtime_Development"));
+        tr.set_runtime_setup_changes(t("Runtime_Changes"));
+        tr.set_runtime_setup_check(t("Runtime_Check"));
+        tr.set_runtime_setup_install(t("Runtime_Install"));
+        tr.set_runtime_setup_open(t("Runtime_Open"));
         tr.set_managed_install_description(t("Workspace_InstallDescription"));
         tr.set_managed_install_button(t("Workspace_Install"));
         tr.set_build_test_title(t("Build_Title"));

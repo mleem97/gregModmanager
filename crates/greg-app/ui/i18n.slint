@@ -2,12 +2,22 @@
 // Populated and updated live by the Rust backend (`actions::apply_ui_translations`)
 // whenever the application starts or the user switches language in Settings.
 export global Tr {
+    in-out property <string> runtime-setup-title: "Mod runtime setup";
+    in-out property <string> runtime-setup-description: "Check the installed MelonLoader, gregCore and Companion files, or preview a runtime bundle.";
+    in-out property <string> runtime-setup-current: "Installed runtime";
+    in-out property <string> runtime-setup-game-folder: "Selected game folder";
+    in-out property <string> runtime-setup-loader: "MelonLoader version to preview";
+    in-out property <string> runtime-setup-development: "Development candidate";
+    in-out property <string> runtime-setup-changes: "Files to change";
+    in-out property <string> runtime-setup-check: "Preview runtime bundle";
+    in-out property <string> runtime-setup-install: "Install reviewed runtime";
+    in-out property <string> runtime-setup-open: "Open runtime setup";
     in-out property <string> build-test-title: "Build test";
     in-out property <string> build-test-description: "Builds the project with local dependency paths. Project build tasks execute code. This checks compilation, not in-game compatibility. Requires .NET SDK 8+ or Rust.";
     in-out property <string> build-test-run: "Run build test";
-    in-out property <string> managed-install-title: "Install Workshop item";
+    in-out property <string> managed-install-title: "Review Workshop installation";
     in-out property <string> managed-install-description: "Download and import into the managed directory. Steam keeps its download cache. Nothing is copied into the game directory.";
-    in-out property <string> managed-install-button: "Install in GameModding";
+    in-out property <string> managed-install-button: "Install";
     in-out property <string> workspace-title: "Review manager directory";
     in-out property <string> workspace-description: "Settings replace the target settings, with the previous target saved in the database. Existing mods and projects stay in the previous directory. Game files are not moved.";
     // Shell & Navigation
@@ -18,7 +28,7 @@ export global Tr {
     in-out property <string> tip-report-bug: "Report a bug";
     in-out property <string> tip-login: "Login";
     in-out property <string> tip-logout: "Logout";
-    in-out property <string> btn-start-game: "Start Game";
+    in-out property <string> btn-start-game: "Start without Mods";
     in-out property <string> tip-start-game-vanilla: "Start Game (vanilla)";
     in-out property <string> btn-start-game-mods: "Start Game (with Mods)";
     in-out property <string> tip-start-game-mods: "Start Game (with Mods)";
@@ -40,7 +50,7 @@ export global Tr {
     in-out property <string> nav-report: "Report";
     in-out property <string> nav-projects: "Projects";
     in-out property <string> nav-new-project: "New Project";
-    in-out property <string> nav-browse: "Browse";
+    in-out property <string> nav-browse: "Find mods";
     in-out property <string> nav-subscribed: "Subscribed";
     in-out property <string> nav-favorited: "Favorited";
     in-out property <string> status-steam-connected: "Steam Connected";
@@ -79,15 +89,24 @@ export global Tr {
     in-out property <string> local-filter-placeholder: "Filter…";
     in-out property <string> local-install-libs: "Install Libraries";
     in-out property <string> local-browse-plugins: "Browse Plugins";
-    in-out property <string> local-install-plugins: "Install Plugins";
+    in-out property <string> local-install-plugins: "Install Assembly Fixer";
     in-out property <string> local-rescan: "Rescan";
     in-out property <string> local-open-folder: "Open folder";
-    in-out property <string> local-active-section: "ACTIVE";
-    in-out property <string> local-disabled-section: "DISABLED";
-    in-out property <string> local-no-active: "No active entries.";
-    in-out property <string> local-no-disabled: "No disabled entries.";
+    in-out property <string> local-add-files: "Add files / ZIP";
+    in-out property <string> local-add-folder: "Add folder";
+    in-out property <string> local-active-section: "Active";
+    in-out property <string> local-disabled-section: "Disabled";
     in-out property <string> local-disable: "Disable";
     in-out property <string> local-enable: "Enable";
+    in-out property <string> local-all: "All statuses";
+    in-out property <string> local-browse-workshop: "Browse Workshop";
+    in-out property <string> local-clear-filters: "Clear filters";
+    in-out property <string> local-empty: "This library is empty";
+    in-out property <string> local-empty-help: "Import files or a folder, or browse the catalog.";
+    in-out property <string> local-filter-status: "Filter by status";
+    in-out property <string> local-game-running: "Stop the game to change your library.";
+    in-out property <string> local-no-matches: "No entries match your filters.";
+    in-out property <string> local-scanning: "Scanning library…";
     in-out property <string> local-remove: "Remove";
 
     // Packs & Collections Page
@@ -144,20 +163,28 @@ export global Tr {
     in-out property <string> editor-cancel: "Cancel";
 
     // Browse Workshop Page
-    in-out property <string> browse-title: "WORKSHOP";
-    in-out property <string> browse-search-placeholder: "Search Workshop or enter Item ID (e.g. 3741628037)…";
+    in-out property <string> browse-title: "Find mods";
+    in-out property <string> browse-back-results: "Back to results";
+    in-out property <string> browse-no-results: "No mods found. Try another name or change the filters.";
+    in-out property <string> browse-search-placeholder: "Mod name or Workshop ID…";
     in-out property <string> browse-tag: "Tag";
     in-out property <string> browse-tag-placeholder: "tag…";
     in-out property <string> browse-search: "Search";
     in-out property <string> browse-lookup-id-placeholder: "Item ID (e.g. 3741628037)…";
     in-out property <string> browse-lookup-id-btn: "Fetch ID";
     in-out property <string> browse-cancel: "Cancel";
+    in-out property <string> browse-clear-selection: "Clear selection";
+    in-out property <string> browse-install-results: "Installation results";
+    in-out property <string> browse-open-installed: "Open My Mods";
+    in-out property <string> browse-review-selected: "Review selection";
+    in-out property <string> browse-selected-count: "selected";
+    in-out property <string> browse-select-for-install: "Select for install";
     in-out property <string> browse-select-hint: "Select an item to see details.";
     in-out property <string> browse-author-label: "Author:";
     in-out property <string> browse-status-label: "Status:";
     in-out property <string> browse-subscribe: "Subscribe";
     in-out property <string> browse-unsubscribe: "Unsubscribe";
-    in-out property <string> browse-import: "Import";
+    in-out property <string> browse-import: "Import as project";
     in-out property <string> browse-steam-page: "Steam page";
     in-out property <string> browse-prev: "Prev";
     in-out property <string> browse-next: "Next";

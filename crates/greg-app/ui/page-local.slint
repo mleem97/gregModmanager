@@ -1,240 +1,256 @@
-import { LineEdit } from "std-widgets.slint";
-import { ScrollView } from "std-widgets.slint";
+import { ComboBox, LineEdit, ListView } from "std-widgets.slint";
 import { IconSet } from "@lucide";
-import { Palette, SectionTitle, Thumb, GregButton, ListCard } from "theme.slint";
+import { Palette, Thumb, GregButton, ListCard } from "theme.slint";
 import { LocalRow } from "models.slint";
 import { Tr } from "i18n.slint";
 
-// Local content page (My Mods / My Plugins / My Libs). One component, the
-// title and rows differ per kind. Enable/disable renames .dll files,
-// removal goes through the shell confirm dialog.
-//
-// The list is split into Active / Disabled sections. Each section is a
-// fixed-frame card (`vertical-stretch` + `min-height`) with its own
-// internal `ScrollView`, so long mod lists scroll inside their box instead
-// of growing past the window.
 export component LocalPage inherits VerticalLayout {
-    in-out property <string> title;
+    in property <string> title;
     in-out property <string> search;
-    in-out property <[LocalRow]> active-rows;
-    in-out property <[LocalRow]> inactive-rows;
-    in-out property <string> status;
-    in property <bool> is-libs: false;
-    in property <bool> is-plugins: false;
+    in-out property <int> status-filter;
+    in property <[LocalRow]> rows;
+    in property <int> total;
+    in property <string> status;
+    in property <string> import-status;
+    in property <bool> import-busy;
+    in property <bool> loading;
+    in property <bool> game-running;
+    in property <bool> is-libs;
+    in property <bool> is-plugins;
 
     callback refresh();
     callback filter-changed();
     callback toggle(int);
     callback remove(int);
     callback open-folder();
+    callback import-content(bool);
+    callback browse-workshop();
     callback open-lib-modal();
     callback open-plugin-modal();
     callback install-plugins();
 
+    private property <bool> can-edit: !root.game-running && !root.import-busy;
+    private property <string> source-label: root.is-libs ? Tr.local-install-libs
+        : root.is-plugins ? Tr.local-browse-plugins : Tr.local-browse-workshop;
+
+    function open-source() {
+        if root.is-libs {
+            root.open-lib-modal();
+        } else if root.is-plugins {
+            root.open-plugin-modal();
+        } else {
+            root.browse-workshop();
+        }
+    }
+
     spacing: 8px;
-    padding: 18px;
+    padding: 16px;
 
-    SectionTitle { text: root.title; }
-
-    // Fixed height: bare input/button rows balloon vertically otherwise.
-    Rectangle {
-        height: 36px;
-        HorizontalLayout {
-            width: parent.width;
-            height: parent.height;
-            spacing: 8px;
-            alignment: center;
-            LineEdit {
-                text <=> root.search;
-                placeholder-text: Tr.local-filter-placeholder;
-                horizontal-stretch: 1;
-                edited(_) => { root.filter-changed(); }
-            }
-            if root.is-libs: GregButton {
-                text: Tr.local-install-libs;
-                has-icon: true;
-                icon: IconSet.Plus;
-                variant: "primary";
-                clicked => { root.open-lib-modal(); }
-            }
-            if root.is-plugins: GregButton {
-                text: Tr.local-browse-plugins;
-                has-icon: true;
-                icon: IconSet.Search;
-                clicked => { root.open-plugin-modal(); }
-            }
-            if root.is-plugins: GregButton {
-                text: Tr.local-install-plugins;
-                has-icon: true;
-                icon: IconSet.Plus;
-                variant: "primary";
-                clicked => { root.install-plugins(); }
-            }
-            GregButton {
-                text: Tr.local-rescan;
-                has-icon: true;
-                icon: IconSet.RefreshCw;
-                clicked => { root.refresh(); }
-            }
-            GregButton {
-                text: Tr.local-open-folder;
-                has-icon: true;
-                icon: IconSet.FolderOpen;
-                clicked => { root.open-folder(); }
-            }
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.title;
+            font-size: 20px;
+            font-weight: 700;
+            color: Palette.on-surface;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+        GregButton {
+            text: Tr.local-rescan;
+            has-icon: true;
+            icon: IconSet.RefreshCw;
+            clicked => { root.refresh(); }
+        }
+        GregButton {
+            text: Tr.local-open-folder;
+            has-icon: true;
+            icon: IconSet.FolderOpen;
+            clicked => { root.open-folder(); }
         }
     }
 
-
-    SectionTitle { text: Tr.local-active-section + " (" + root.active-rows.length + ")"; }
-    ListCard {
-        vertical-stretch: 1;
-        min-height: 140px;
-        ScrollView {
-            width: parent.width;
-            height: parent.height;
-            VerticalLayout {
-                padding: 6px;
-                spacing: 2px;
-                if root.active-rows.length == 0: Text {
-                    text: Tr.local-no-active;
-                    font-size: 12px;
-                    color: Palette.on-variant;
-                    horizontal-alignment: center;
-                }
-                for row in root.active-rows: Rectangle {
-                    height: 44px;
-                    background: Palette.container;
-                    border-radius: Palette.radius-lg;
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 8px;
-                        spacing: 8px;
-                        Thumb {
-                            src: row.thumb;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        Rectangle {
-                            width: 8px;
-                            height: 8px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 4px;
-                            background: Palette.secondary;
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            alignment: center;
-                            Text {
-                                text: row.name;
-                                font-size: 12px;
-                                font-weight: 700;
-                                color: Palette.on-surface;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: row.detail;
-                                font-size: 10px;
-                                color: Palette.on-variant;
-                                overflow: elide;
-                            }
-                        }
-                        GregButton {
-                            text: Tr.local-disable;
-                            has-icon: true;
-                            icon: IconSet.Power;
-                            clicked => { root.toggle(row.index); }
-                        }
-                        GregButton {
-                            text: Tr.local-remove;
-                            has-icon: true;
-                            icon: IconSet.Trash2;
-                            variant: "danger";
-                            clicked => { root.remove(row.index); }
-                        }
-                    }
-                }
-            }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        GregButton {
+            text: Tr.local-add-files;
+            has-icon: true;
+            icon: IconSet.Plus;
+            variant: "primary";
+            enabled: root.can-edit;
+            clicked => { root.import-content(false); }
+        }
+        GregButton {
+            text: Tr.local-add-folder;
+            has-icon: true;
+            icon: IconSet.FolderOpen;
+            enabled: root.can-edit;
+            clicked => { root.import-content(true); }
+        }
+        if root.total > 0 || root.loading: GregButton {
+            text: root.source-label;
+            has-icon: true;
+            icon: IconSet.Search;
+            clicked => { root.open-source(); }
         }
     }
 
-    SectionTitle { text: Tr.local-disabled-section + " (" + root.inactive-rows.length + ")"; }
-    ListCard {
-        vertical-stretch: 1;
-        min-height: 110px;
-        ScrollView {
-            width: parent.width;
-            height: parent.height;
-            VerticalLayout {
-                padding: 6px;
-                spacing: 2px;
-                if root.inactive-rows.length == 0: Text {
-                    text: Tr.local-no-disabled;
-                    font-size: 12px;
-                    color: Palette.on-variant;
-                    horizontal-alignment: center;
-                }
-                for row in root.inactive-rows: Rectangle {
-                    height: 44px;
-                    background: Palette.container;
-                    border-radius: Palette.radius-lg;
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 8px;
-                        spacing: 8px;
-                        Thumb {
-                            src: row.thumb;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        Rectangle {
-                            width: 8px;
-                            height: 8px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 4px;
-                            background: Palette.outline;
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            alignment: center;
-                            Text {
-                                text: row.name;
-                                font-size: 12px;
-                                font-weight: 700;
-                                color: Palette.on-variant;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: row.detail;
-                                font-size: 10px;
-                                color: Palette.on-variant;
-                                overflow: elide;
-                            }
-                        }
-                        GregButton {
-                            text: Tr.local-enable;
-                            has-icon: true;
-                            icon: IconSet.Power;
-                            variant: "primary";
-                            clicked => { root.toggle(row.index); }
-                        }
-                        GregButton {
-                            text: Tr.local-remove;
-                            has-icon: true;
-                            icon: IconSet.Trash2;
-                            variant: "danger";
-                            clicked => { root.remove(row.index); }
-                        }
-                    }
-                }
-            }
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit {
+            text <=> root.search;
+            placeholder-text: Tr.local-filter-placeholder;
+            horizontal-stretch: 1;
+            edited(_) => { root.filter-changed(); }
+        }
+        ComboBox {
+            preferred-width: 152px;
+            horizontal-stretch: 0;
+            model: [Tr.local-all, Tr.local-active-section, Tr.local-disabled-section];
+            current-index <=> root.status-filter;
+            accessible-label: Tr.local-filter-status;
+            selected(_) => { root.filter-changed(); }
         }
     }
 
-    Text {
-        text: root.status;
-        font-size: 11px;
-        color: Palette.on-variant;
+    if root.game-running || root.import-status != "": Text {
+        text: root.game-running ? Tr.local-game-running : root.import-status;
+        color: root.game-running ? Palette.on-surface : Palette.on-variant;
+        font-size: 12px;
+        max-height: 40px;
+        wrap: word-wrap;
         overflow: elide;
+    }
+
+    ListCard {
+        vertical-stretch: 1;
+        if root.rows.length == 0: VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            alignment: start;
+            Text {
+                text: root.loading ? Tr.local-scanning
+                    : root.total > 0 ? Tr.local-no-matches : Tr.local-empty;
+                font-size: 14px;
+                font-weight: 700;
+                color: Palette.on-surface;
+                wrap: word-wrap;
+            }
+            if !root.loading && root.total == 0: Text {
+                text: Tr.local-empty-help;
+                font-size: 13px;
+                color: Palette.on-variant;
+                wrap: word-wrap;
+            }
+            if !root.loading: HorizontalLayout {
+                alignment: start;
+                GregButton {
+                    text: root.total > 0 ? Tr.local-clear-filters : root.source-label;
+                    has-icon: true;
+                    icon: root.total > 0 ? IconSet.X : IconSet.Search;
+                    clicked => {
+                        if root.total > 0 {
+                            root.search = "";
+                            root.status-filter = 0;
+                            root.filter-changed();
+                        } else {
+                            root.open-source();
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.rows.length > 0: ListView {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            for row in root.rows: Rectangle {
+                height: 52px;
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Palette.outline;
+                }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Thumb { src: row.thumb; y: (parent.height - self.height) / 2; }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        alignment: center;
+                        Text {
+                            text: row.name;
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: Palette.on-surface;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: row.detail;
+                            font-size: 11px;
+                            color: Palette.on-variant;
+                            overflow: elide;
+                        }
+                    }
+                    Text {
+                        text: row.enabled ? Tr.local-active-section : Tr.local-disabled-section;
+                        width: 88px;
+                        font-size: 11px;
+                        color: row.enabled ? Palette.secondary : Palette.on-variant;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        width: 128px;
+                        alignment: center;
+                        GregButton {
+                            text: row.enabled ? Tr.local-disable : Tr.local-enable;
+                            has-icon: true;
+                            enabled: root.can-edit;
+                            icon: IconSet.Power;
+                            clicked => { root.toggle(row.index); }
+                        }
+                    }
+                    VerticalLayout {
+                        width: 112px;
+                        alignment: center;
+                        GregButton {
+                            text: Tr.local-remove;
+                            has-icon: true;
+                            enabled: root.can-edit;
+                            icon: IconSet.Trash2;
+                            clicked => { root.remove(row.index); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.status;
+            font-size: 11px;
+            color: Palette.on-variant;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.is-plugins: GregButton {
+            text: Tr.local-install-plugins;
+            has-icon: true;
+            icon: IconSet.Download;
+            enabled: root.can-edit;
+            clicked => { root.install-plugins(); }
+        }
     }
 }

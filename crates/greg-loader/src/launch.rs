@@ -271,14 +271,18 @@ impl GameSession {
                 "modded launches require a verified managed workspace runtime".into(),
             ));
         }
+        let _operation = crate::runtime_install::acquire_runtime_operation(game_root)?;
         Self::start_inner(game_root, exe, mode, None)
     }
 
     /// Starts a verified managed game without blocking for process discovery or
     /// runtime acknowledgement. Call `poll` on the normal UI tick.
     pub fn start_managed(game_root: &Path, exe: &Path, manager_base: &Path) -> Result<Self> {
-        crate::managed_runtime::validate_managed_runtime(game_root, manager_base)?;
-        let managed = crate::managed_runtime::ManagedLaunch::prepare(manager_base)?;
+        let _operation = crate::runtime_install::acquire_runtime_operation(game_root)?;
+        let descriptor =
+            crate::managed_runtime::verified_runtime_descriptor(game_root, manager_base)?;
+        let mut managed = crate::managed_runtime::ManagedLaunch::prepare(manager_base)?;
+        managed.bind_descriptor(descriptor);
         Self::start_inner(game_root, exe, LaunchMode::Mods, Some(managed))
     }
 
@@ -288,6 +292,7 @@ impl GameSession {
         mode: LaunchMode,
         managed: Option<crate::managed_runtime::ManagedLaunch>,
     ) -> Result<Self> {
+        crate::runtime_install::require_install_unlocked(game_root)?;
         let exe_name = exe
             .file_name()
             .and_then(|n| n.to_str())

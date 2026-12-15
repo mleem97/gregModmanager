@@ -38,12 +38,35 @@ paths, symlinks and overwrites of unowned directories fail. Updates use staged
 replacement with rollback per content category; multi-category packages are not
 one filesystem-wide transaction. Disabled files/packages stay disabled.
 
-**Install in GameModding** and **Import** serve different actions in Workshop
+**Install** and **Import as project** serve different actions in Workshop
 Browse. The former installs content for local management after a review dialog;
 the latter creates an editable publishing project in `Workshop`. Neither writes
 Workshop payloads into the game installation. Library/plugin installation dialogs
 also target managed UserLibs/Melons. The runtime itself still needs an explicitly
 installed MelonLoader/framework bootstrap in the game installation.
+
+Open **Find mods** from the sidebar. Each result has an **Install** action.
+Use the checkboxes to select several items across pages or searches.
+**Review selection** shows the item IDs and destination before the
+manager starts downloading. It processes items in selection order and reports
+each outcome. Successful installs stay in the workspace if you cancel or a
+later item fails. Failed and cancelled items stay selected for retry. Choose
+**Open My Mods** to return to the local library after installation.
+
+To bring in existing content, open **My Mods**, **My Plugins**, or **My Libs**
+and choose **Add files / ZIP** or **Add folder**. You can select files from an
+existing game library, a ZIP package, or a folder of your own. The manager adds
+the selection to the corresponding managed directory, leaves the source in
+place, and reports name conflicts without replacing existing content. An
+imported folder or ZIP appears as one entry so its files and assets can be
+enabled, disabled, or removed together.
+
+The importer supports standard ZIP archives up to 1 GiB, 4,096 entries, and
+2 GiB of extracted data.
+
+Use the status filter to view all, active, or disabled entries. Search matches
+the name or location. An empty library links to the Workshop, the plugin
+catalog, or the framework library installer.
 
 ## Existing data and changing the base
 

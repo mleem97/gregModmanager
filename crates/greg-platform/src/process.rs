@@ -60,7 +60,13 @@ pub fn spawn_proton_tracked_with_env(
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| PlatformError::Other("cannot determine Steam library root".into()))?;
-    let proton = find_proton_runner(common_dir)?;
+    let client_root = steam_client_root(library_root);
+    let proton = find_proton_runner(common_dir).or_else(|original_error| {
+        if client_root == library_root {
+            return Err(original_error);
+        }
+        find_proton_runner(&client_root.join("steamapps/common"))
+    })?;
     let compat_data = library_root
         .join("steamapps/compatdata")
         .join(app_id.to_string());
@@ -84,12 +90,14 @@ pub fn spawn_proton_tracked_with_env(
         .env("WINEDLLOVERRIDES", "version=n,b")
         .env("STEAM_COMPAT_DATA_PATH", &compat_data)
         .env("STEAM_COMPAT_INSTALL_PATH", game_root)
-        .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", library_root);
+        .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &client_root);
     for name in [
         "GREGMODMANAGER_MANAGED",
         "GREGMODMANAGER_ROOT",
         "GREGMODMANAGER_SESSION",
         "GREGMODMANAGER_READY",
+        "GREGMODMANAGER_DESCRIPTOR_SHA256",
+        "MELONLOADER_EXPECTED_PROFILE",
     ] {
         command.env_remove(name);
     }
@@ -134,6 +142,26 @@ pub fn path_for_child(path: &Path, windows_game: bool) -> Result<std::ffi::OsStr
     }
     let _ = windows_game;
     Ok(path.as_os_str().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn steam_client_root(game_library: &Path) -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
+        let path = std::path::PathBuf::from(root);
+        if path.is_absolute() && path.is_dir() {
+            return path;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        for relative in [".steam/root", ".local/share/Steam", ".var/app/com.valvesoftware.Steam/data/Steam"] {
+            let path = home.join(relative);
+            if path.join("steamapps/libraryfolders.vdf").is_file() {
+                return path;
+            }
+        }
+    }
+    game_library.to_owned()
 }
 
 #[cfg(target_os = "linux")]
@@ -196,6 +224,8 @@ pub fn spawn_tracked_with_env(
         "GREGMODMANAGER_ROOT",
         "GREGMODMANAGER_SESSION",
         "GREGMODMANAGER_READY",
+        "GREGMODMANAGER_DESCRIPTOR_SHA256",
+        "MELONLOADER_EXPECTED_PROFILE",
     ] {
         command.env_remove(name);
     }

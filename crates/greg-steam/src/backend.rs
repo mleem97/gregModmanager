@@ -924,16 +924,15 @@ pub(crate) mod real {
                         progress((done as f32 / total as f32).clamp(0.0, 1.0));
                     }
                 }
-                if let Some(info) = self.client.ugc().item_install_info(file_id) {
-                    let folder = PathBuf::from(&info.folder);
-                    if folder.is_dir() {
-                        let done = self
-                            .client
-                            .ugc()
-                            .item_download_info(file_id)
-                            .map(|(d, t)| t == 0 || d >= t)
-                            .unwrap_or(true);
-                        if done {
+                // Steam can report the previous installation while its replacement is queued.
+                let state = self.client.ugc().item_state(file_id);
+                let updating = steamworks::ItemState::NEEDS_UPDATE
+                    | steamworks::ItemState::DOWNLOAD_PENDING
+                    | steamworks::ItemState::DOWNLOADING;
+                if state.contains(steamworks::ItemState::INSTALLED) && !state.intersects(updating) {
+                    if let Some(info) = self.client.ugc().item_install_info(file_id) {
+                        let folder = PathBuf::from(info.folder);
+                        if folder.is_dir() {
                             progress(1.0);
                             return Ok(folder);
                         }

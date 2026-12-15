@@ -28,6 +28,10 @@ struct RuntimeDescriptor {
     core_sha256: String,
     companion_sha256: String,
     startup_hook: bool,
+    #[serde(default)]
+    loader_path: Option<String>,
+    #[serde(default)]
+    loader_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -37,15 +41,34 @@ struct Ready {
     session: String,
     vanilla_blocked: bool,
     managed_sources: bool,
+    error_code: Option<String>,
 }
 
 /// Verifies the explicitly deployed runtime before the app releases Steam.
 /// Missing/unsupported descriptors, changed DLLs or escaping paths fail closed.
 pub fn validate_managed_runtime(game_root: &Path, manager_base: &Path) -> Result<()> {
+    verified_runtime_profile(game_root, manager_base).map(|_| ())
+}
+
+/// Returns the verified loader framework, or None for a legacy descriptor without a loader path.
+pub fn verified_runtime_profile(game_root: &Path, manager_base: &Path) -> Result<Option<String>> {
+    verified_runtime_descriptor(game_root, manager_base).map(|descriptor| descriptor.profile)
+}
+
+pub(crate) struct VerifiedRuntimeDescriptor {
+    sha256: String,
+    profile: Option<String>,
+}
+
+pub(crate) fn verified_runtime_descriptor(
+    game_root: &Path,
+    manager_base: &Path,
+) -> Result<VerifiedRuntimeDescriptor> {
     // The selected Steam installation can be reached through ~/.steam links.
     // Resolve that trusted root first, then reject links beneath its boundary.
     crate::sync::validate_managed_path(manager_base)?;
     let game_root = game_root.canonicalize().map_err(io_err)?;
+    crate::runtime_install::require_install_unlocked(&game_root)?;
     let manager_base = manager_base.canonicalize().map_err(io_err)?;
     if game_root.starts_with(&manager_base) || manager_base.starts_with(&game_root) {
         return Err(LoaderError::InvalidArtefact(
@@ -95,7 +118,44 @@ pub fn validate_managed_runtime(game_root: &Path, manager_base: &Path) -> Result
             "core and Companion artifacts must be distinct".into(),
         ));
     }
-    Ok(())
+    let mut profile = None;
+    match (&descriptor.loader_path, &descriptor.loader_sha256) {
+        (None, None) => {} // Legacy descriptors remain governed by the live handshake.
+        (Some(relative), Some(expected)) => {
+            let framework = crate::runtime_bundle::profile_from_loader_path(relative)
+                .ok_or_else(|| LoaderError::InvalidArtefact(
+                    "loader artifact must use the supported MelonLoader path".into(),
+                ))?;
+            let artifact = checked_artifact(&game_root, relative)?;
+            if artifact == checked_artifact(&game_root, &descriptor.core_path)?
+                || artifact == checked_artifact(&game_root, &descriptor.companion_path)?
+            {
+                return Err(LoaderError::InvalidArtefact(
+                    "loader, core and Companion artifacts must be distinct".into(),
+                ));
+            }
+            if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(LoaderError::InvalidArtefact(
+                    "invalid loader SHA256 digest".into(),
+                ));
+            }
+            if !hash_file(&artifact)?.eq_ignore_ascii_case(expected) {
+                return Err(LoaderError::InvalidArtefact(
+                    "loader artifact changed".into(),
+                ));
+            }
+            profile = Some(framework.to_owned());
+        }
+        _ => {
+            return Err(LoaderError::InvalidArtefact(
+                "incomplete loader verification".into(),
+            ))
+        }
+    }
+    Ok(VerifiedRuntimeDescriptor {
+        sha256: hex::encode(Sha256::digest(&data)),
+        profile,
+    })
 }
 
 fn checked_artifact(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -126,7 +186,7 @@ fn checked_artifact(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn hash_file(path: &Path) -> Result<String> {
+pub(crate) fn hash_file(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path).map_err(io_err)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; 64 * 1024];
@@ -167,6 +227,7 @@ pub(crate) struct ManagedLaunch {
     pub(crate) base: PathBuf,
     pub(crate) session: String,
     pub(crate) ready: PathBuf,
+    descriptor: Option<VerifiedRuntimeDescriptor>,
     started: Instant,
     confirmed: bool,
 }
@@ -199,9 +260,14 @@ impl ManagedLaunch {
             base,
             session,
             ready,
+            descriptor: None,
             started: Instant::now(),
             confirmed: false,
         })
+    }
+
+    pub(crate) fn bind_descriptor(&mut self, descriptor: VerifiedRuntimeDescriptor) {
+        self.descriptor = Some(descriptor);
     }
 
     pub(crate) fn environment(&self, windows_game: bool) -> Result<Vec<(OsString, OsString)>> {
@@ -209,33 +275,70 @@ impl ManagedLaunch {
             greg_platform::process::path_for_child(path, windows_game)
                 .map_err(|error| LoaderError::Other(error.to_string()))
         };
-        Ok(vec![
+        let mut environment = vec![
             ("GREGMODMANAGER_MANAGED".into(), "1".into()),
             ("GREGMODMANAGER_ROOT".into(), child_path(&self.base)?),
             ("GREGMODMANAGER_SESSION".into(), self.session.clone().into()),
             ("GREGMODMANAGER_READY".into(), child_path(&self.ready)?),
-        ])
+        ];
+        if let Some(descriptor) = &self.descriptor {
+            environment.push((
+                "GREGMODMANAGER_DESCRIPTOR_SHA256".into(),
+                descriptor.sha256.as_str().into(),
+            ));
+            if let Some(profile) = &descriptor.profile {
+                environment.push((
+                    "MELONLOADER_EXPECTED_PROFILE".into(),
+                    profile.as_str().into(),
+                ));
+                #[cfg(target_os = "linux")]
+                if windows_game {
+                    if let Some(archive) = std::env::var_os("MELONLOADER_RUNTIME_ARCHIVE") {
+                        let path = Path::new(&archive);
+                        if path.is_absolute() {
+                            environment.push(("MELONLOADER_RUNTIME_ARCHIVE".into(), child_path(path)?));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(environment)
     }
 
     pub(crate) fn poll(&mut self) -> Result<bool> {
-        if self.confirmed {
-            return Ok(true);
-        }
         crate::sync::validate_managed_path(&self.ready)?;
         if self.ready.exists() {
             let record: Ready =
                 serde_json::from_slice(&bounded_file(&self.ready, MAX_READY_BYTES)?)
                     .map_err(crate::error::json_err)?;
-            if record.schema_version != 1
-                || record.session != self.session
-                || !record.vanilla_blocked
-                || !record.managed_sources
-            {
+            if record.schema_version != 1 || record.session != self.session {
+                return Err(LoaderError::InvalidArtefact(
+                    "managed readiness does not match this launch or required protections".into(),
+                ));
+            }
+            if let Some(code) = record.error_code {
+                let detail = match code.as_str() {
+                    "LOADER_START_FAILED" => "MelonLoader failed to start",
+                    "UNSUPPORTED_GAME_BUILD" => "unsupported game build",
+                    "GAME_API_UNVERIFIED" => "unverified game API",
+                    "SAFE_MODE_ACTIVE" => "explicit Safe Mode is active",
+                    "DOCTOR_REPORT_FAILED" => "game compatibility diagnostics failed",
+                    "MANAGED_HOOKS_UNVERIFIED" => "required game hooks could not be verified",
+                    _ => "unknown runtime rejection",
+                };
+                return Err(LoaderError::InvalidArtefact(format!(
+                    "managed startup rejected: {detail}"
+                )));
+            }
+            if !record.vanilla_blocked || !record.managed_sources {
                 return Err(LoaderError::InvalidArtefact(
                     "managed readiness does not match this launch or required protections".into(),
                 ));
             }
             self.confirmed = true;
+            return Ok(true);
+        }
+        if self.confirmed {
             return Ok(true);
         }
         if self.started.elapsed() >= STARTUP_TIMEOUT {
@@ -298,6 +401,131 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn valid_descriptor_does_not_hide_an_interrupted_install() {
+        let root = fixture();
+        let game = root.join("game");
+        let manager = root.join("manager");
+        descriptor(&root, "Mods/core.dll");
+        let lock = game.join(crate::runtime_install::INSTALL_LOCK);
+        let saved = lock.join("previous");
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::write(saved.join("backup.dll"), b"original").unwrap();
+
+        let error = validate_managed_runtime(&game, &manager).unwrap_err();
+        assert!(error.to_string().contains(&lock.display().to_string()));
+        assert_eq!(
+            std::fs::read(saved.join("backup.dll")).unwrap(),
+            b"original"
+        );
+
+        std::fs::rename(&lock, game.join(".greg-runtime-backup-fixture")).unwrap();
+        assert!(validate_managed_runtime(&game, &manager).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn optional_loader_hash_is_checked_without_breaking_legacy_descriptors() {
+        let root = fixture();
+        descriptor(&root, "Mods/core.dll");
+        let path = root.join("game/UserData/gregModmanager/runtime-v1.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let check = || validate_managed_runtime(&root.join("game"), &root.join("manager"));
+        assert!(check().is_ok());
+        std::fs::create_dir_all(root.join("game/MelonLoader/net6")).unwrap();
+        let loader = root.join("game/MelonLoader/net6/MelonLoader.dll");
+        std::fs::write(&loader, b"loader").unwrap();
+        json["loaderPath"] = "MelonLoader/net6/MelonLoader.dll".into();
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(check().is_err());
+        json["loaderSha256"] = hash_file(&loader).unwrap().into();
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(check().is_ok());
+        json["loaderPath"] = "Mods/./core.dll".into();
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(check().is_err());
+        json["loaderPath"] = "MelonLoader/net6/MelonLoader.dll".into();
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        std::fs::write(&loader, b"changed").unwrap();
+        assert!(check().is_err());
+        let modern = root.join("game/MelonLoader/net10.0/MelonLoader.dll");
+        std::fs::create_dir_all(modern.parent().unwrap()).unwrap();
+        std::fs::write(&modern, b"loader").unwrap();
+        json["loaderPath"] = "MelonLoader/net10.0/MelonLoader.dll".into();
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(check().is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn launch_exports_digest_of_exact_verified_descriptor_bytes() {
+        let root = fixture();
+        descriptor(&root, "Mods/core.dll");
+        let descriptor_path = root.join("game/UserData/gregModmanager/runtime-v1.json");
+        let loader = root.join("game/MelonLoader/net11.0/MelonLoader.dll");
+        std::fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        std::fs::write(&loader, b"loader").unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&descriptor_path).unwrap()).unwrap();
+        json["loaderPath"] = "MelonLoader/net11.0/MelonLoader.dll".into();
+        json["loaderSha256"] = hash_file(&loader).unwrap().into();
+        std::fs::write(&descriptor_path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let expected = hash_file(&descriptor_path).unwrap();
+        let digest =
+            verified_runtime_descriptor(&root.join("game"), &root.join("manager")).unwrap();
+        std::fs::write(&descriptor_path, b"changed after verification").unwrap();
+        let mut launch = ManagedLaunch::prepare(&root.join("manager")).unwrap();
+        launch.bind_descriptor(digest);
+        let environment = launch.environment(false).unwrap();
+        assert!(environment.contains(&(
+            OsString::from("GREGMODMANAGER_DESCRIPTOR_SHA256"),
+            OsString::from(expected)
+        )));
+        assert!(environment.contains(&(
+            OsString::from("MELONLOADER_EXPECTED_PROFILE"),
+            OsString::from("net11.0")
+        )));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn legacy_descriptor_does_not_assert_a_modern_profile() {
+        let root = fixture();
+        descriptor(&root, "Mods/core.dll");
+        let verified =
+            verified_runtime_descriptor(&root.join("game"), &root.join("manager")).unwrap();
+        let mut launch = ManagedLaunch::prepare(&root.join("manager")).unwrap();
+        launch.bind_descriptor(verified);
+        assert!(launch
+            .environment(false)
+            .unwrap()
+            .iter()
+            .all(|(key, _)| { key != "MELONLOADER_EXPECTED_PROFILE" }));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn readiness_reports_rejection_for_its_own_session_only() {
+        let root = fixture();
+        let mut launch = ManagedLaunch::prepare(&root.join("manager")).unwrap();
+        let mut record = serde_json::json!({
+            "schemaVersion":1,"session":"stale","vanillaBlocked":false,
+            "managedSources":true,"errorCode":"UNSUPPORTED_GAME_BUILD"
+        });
+        std::fs::write(&launch.ready, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(!launch
+            .poll()
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported game build"));
+        record["session"] = launch.session.clone().into();
+        std::fs::write(&launch.ready, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(launch
+            .poll()
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported game build"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn readiness_requires_fresh_nonce_and_both_runtime_guards() {
         let root = fixture();

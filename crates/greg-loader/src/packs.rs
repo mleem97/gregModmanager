@@ -50,6 +50,17 @@ pub fn apply_pack(
     subscribe: Option<&dyn Fn(u64) -> std::result::Result<(), String>>,
     unsubscribe: Option<&dyn Fn(u64) -> std::result::Result<(), String>>,
 ) -> Result<ApplyReport> {
+    apply_pack_while(collection, game_root, subscribe, unsubscribe, || Ok(()))
+}
+
+/// Stop between entries while retaining the outcome of completed operations.
+pub fn apply_pack_while(
+    collection: &ModCollectionDefinition,
+    game_root: &Path,
+    subscribe: Option<&dyn Fn(u64) -> std::result::Result<(), String>>,
+    unsubscribe: Option<&dyn Fn(u64) -> std::result::Result<(), String>>,
+    check_running: impl Fn() -> std::result::Result<(), String>,
+) -> Result<ApplyReport> {
     let mut report = ApplyReport::default();
     if !collection.enabled {
         report.errors.push(format!(
@@ -58,9 +69,102 @@ pub fn apply_pack(
         ));
         return Ok(report);
     }
-    for entry in &collection.items {
+    let disabled: std::collections::HashSet<_> = collection.items.iter()
+        .filter(|item| !item.enabled && item.local_path.is_none())
+        .map(|item| item.published_file_id)
+        .collect();
+    // Reject contradictory instructions before changing local files or Steam subscriptions.
+    for entry in collection.items.iter().filter(|item| item.enabled) {
+        for id in &entry.workshop_dependency_ids {
+            if *id == 0 || disabled.contains(id) {
+                report.errors.push(format!("{}: invalid or disabled Workshop dependency {id}", entry.title));
+            }
+        }
+    }
+    if !report.errors.is_empty() {
+        return Ok(report);
+    }
+    // Schedule declared pack members first, retaining pack order among ready entries.
+    let mut members = std::collections::HashMap::new();
+    for (index, item) in collection.items.iter().enumerate() {
+        if item.local_path.is_none() && item.published_file_id != 0
+            && members.insert(item.published_file_id, index).is_some()
+        {
+            report.errors.push(format!("Duplicate Workshop member {}", item.published_file_id));
+            return Ok(report);
+        }
+    }
+    let count = collection.items.len();
+    let mut remaining = vec![0usize; count];
+    let mut dependents = vec![Vec::new(); count];
+    for (index, item) in collection.items.iter().enumerate().filter(|(_, item)| item.enabled) {
+        for dependency in &item.workshop_dependency_ids {
+            if let Some(&parent) = members.get(dependency) {
+                dependents[parent].push(index);
+                remaining[index] += 1;
+            }
+        }
+    }
+    let mut ready: std::collections::BTreeSet<_> = (0..count).filter(|&i| remaining[i] == 0).collect();
+    let mut order = Vec::with_capacity(count);
+    while let Some(index) = ready.pop_first() {
+        order.push(index);
+        for &child in &dependents[index] {
+            remaining[child] -= 1;
+            if remaining[child] == 0 {
+                ready.insert(child);
+            }
+        }
+    }
+    if order.len() != count {
+        report.errors.push("Workshop dependency cycle in modpack".into());
+        return Ok(report);
+    }
+    for index in order {
+        let entry = &collection.items[index];
+        if let Err(reason) = check_running() {
+            report.errors.push(reason);
+            break;
+        }
+        if entry.enabled {
+            let mut ready = true;
+            for &id in &entry.workshop_dependency_ids {
+                if report.subscribed.contains(&id) {
+                    continue;
+                }
+                if members.contains_key(&id) {
+                    report.errors.push(format!("{}: prerequisite {id} was not installed", entry.title));
+                    ready = false;
+                    break;
+                }
+                if let Err(reason) = check_running() {
+                    report.errors.push(reason);
+                    return Ok(report);
+                }
+                match subscribe {
+                    Some(install) => match install(id) {
+                        Ok(()) => report.subscribed.push(id),
+                        Err(error) => {
+                            report.errors.push(format!("{}: dependency {id}: {error}", entry.title));
+                            ready = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        if !report.skipped_no_steam.contains(&id) {
+                            report.skipped_no_steam.push(id);
+                        }
+                        ready = false;
+                    }
+                }
+            }
+            if !ready {
+                continue;
+            }
+        }
         if let Some(path) = entry.local_path.as_deref() {
-            let path = Path::new(path);
+            let member_path = game_root.join(path);
+            let path = member_path.as_path();
             // Collection files can be imported from untrusted sources. Local
             // entries are only allowed below the selected managed content root.
             if let Err(error) = validate_local_member(game_root, path) {
@@ -69,21 +173,24 @@ pub fn apply_pack(
             }
             let mut actual = path.to_path_buf();
             if !actual.exists() {
-                let raw = path.to_string_lossy();
-                actual = match raw.strip_suffix(".disabled") {
-                    Some(enabled_path) => enabled_path.into(),
-                    None => format!("{raw}.disabled").into(),
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let enabled_name = crate::local_content::without_disabled_suffix(&name);
+                actual = if enabled_name == name {
+                    path.with_file_name(format!("{name}.disabled"))
+                } else {
+                    path.with_file_name(enabled_name)
                 };
             }
             if let Err(error) = validate_local_member(game_root, &actual) {
                 report.errors.push(format!("{}: {error}", entry.title));
                 continue;
             }
-            let currently_enabled = !actual
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .ends_with(".disabled");
+            if !actual.exists() {
+                report.errors.push(format!("{}: local pack member is missing: {}", entry.title, path.display()));
+                continue;
+            }
+            let name = actual.file_name().unwrap_or_default().to_string_lossy();
+            let currently_enabled = crate::local_content::without_disabled_suffix(&name) == name;
             let probe = crate::local_content::LocalContentEntry {
                 name: entry.title.clone(),
                 detail: String::new(),
@@ -111,6 +218,7 @@ pub fn apply_pack(
         }
         let id = entry.published_file_id;
         if entry.enabled {
+            if report.subscribed.contains(&id) { continue; }
             match subscribe {
                 Some(subscribe) => match subscribe(id) {
                     Ok(()) => report.subscribed.push(id),
@@ -223,6 +331,35 @@ mod tests {
     }
 
     #[test]
+    fn workshop_chain_orders_installs_and_propagates_dependency_failures() {
+        let item = |published_file_id, workshop_dependency_ids| ModCollectionEntry {
+            published_file_id,
+            workshop_dependency_ids,
+            ..Default::default()
+        };
+        let mut pack = pack_with(vec![item(1, vec![2]), item(2, vec![3]), item(3, vec![])]);
+        let report = apply_pack(&pack, Path::new("."), Some(&|_| Ok(())), None).unwrap();
+        assert!(report.errors.is_empty());
+        assert_eq!(report.subscribed, [3, 2, 1]);
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let unavailable = |id| {
+            calls.borrow_mut().push(id);
+            Err("download unavailable".into())
+        };
+        let report = apply_pack(&pack, Path::new("."), Some(&unavailable), None).unwrap();
+        assert_eq!(*calls.borrow(), [3]);
+        assert!(report.subscribed.is_empty());
+        assert_eq!(report.errors.len(), 3);
+
+        pack.items[2].workshop_dependency_ids.push(1);
+        calls.borrow_mut().clear();
+        let report = apply_pack(&pack, Path::new("."), Some(&unavailable), None).unwrap();
+        assert!(calls.borrow().is_empty());
+        assert!(report.errors.iter().any(|message| message.contains("cycle")));
+    }
+
+    #[test]
     fn subscribes_workshop_entries() {
         let pack = pack_with(vec![
             ModCollectionEntry {
@@ -247,6 +384,61 @@ mod tests {
         .unwrap();
         assert_eq!(report.subscribed, vec![11]);
         assert_eq!(report.unsubscribed, vec![22]);
+    }
+
+    #[test]
+    fn pack_unsubscribe_retires_confirmed_items_and_restores_rejected_items() {
+        let base = std::env::temp_dir().join(format!(
+            "greg-pack-unsubscribe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = base.join("steam");
+        let workspace = base.join("manager");
+        let mods = source.join("content/Mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("mod.dll"), b"workshop mod").unwrap();
+        for id in [21, 22] {
+            let result = crate::sync::sync_managed_item(id, &source, &workspace);
+            assert!(result.success, "{:?}", result.error);
+        }
+        let configs = workspace.join("ModConfigs/21");
+        std::fs::create_dir_all(&configs).unwrap();
+        std::fs::write(configs.join("settings.json"), b"user settings").unwrap();
+        let pack = pack_with(
+            [21, 22]
+                .into_iter()
+                .map(|id| ModCollectionEntry {
+                    published_file_id: id,
+                    title: id.to_string(),
+                    enabled: false,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let game_modding = workspace.join("GameModding");
+        let unsubscribe = |id| {
+            crate::sync::unsubscribe_managed_item(id, &workspace, || {
+                if id == 22 {
+                    return Err(LoaderError::Other("Steam rejected request".into()));
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())
+        };
+        let report = apply_pack(&pack, &game_modding, None, Some(&unsubscribe)).unwrap();
+        assert_eq!(report.unsubscribed, vec![21]);
+        assert_eq!(report.errors, ["unsubscribe 22: Steam rejected request"]);
+        assert!(!game_modding.join("Mods/21").exists());
+        assert!(game_modding.join("Mods/22/mod.dll").is_file());
+        assert_eq!(
+            std::fs::read(configs.join("settings.json")).unwrap(),
+            b"user settings"
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

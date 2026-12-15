@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Check or install a pinned Android APK on a selected ADB device with `gregcli loader-adb` and a verified embedded installer. The default interpreter is `python` on Windows and `python3` on Unix.
+
+- Select a .NET 6–11 installation profile in desktop setup. The default is .NET 10. Configure a pinned mirror per profile with `GREG_RUNTIME_MIRROR_URL_NET<major>` and `GREG_RUNTIME_MIRROR_SHA256_NET<major>`.
+- Show the verified bundle’s target framework in the desktop install preview.
+
+- Read and verify embedded MelonLoader catalogs and select a loader ZIP by runtime major and platform for later deployment.
+- Extract a verified loader ZIP with the `loader-profile-extract` CLI command.
+- Preserve the selected CoreCLR loader path and digest in managed runtime installation previews.
+- Require the verified CoreCLR profile when launching a managed game.
+- Stage a verified local runtime bundle outside the game via `runtime-bundle-stage`.
+- Install a verified local runtime bundle into a stopped game via `runtime-bundle-install`, retaining replaced files.
+- Apply a reviewed runtime bundle from the desktop setup dialog and display the retained backup location.
+- Allow the runtime preview to download a pinned HTTPS mirror asset instead of discovering a GitHub release.
+- Move managed Workshop payloads out of the active workspace on unsubscribe while preserving their configuration.
+- Keep the Workshop detail view responsive while Steam confirms a subscription change.
+- Apply modpacks in the background and postpone game launches until the changes finish.
+
+### Fixed
+
+- Show the recovery directory when a pending runtime installation blocks validation, installation, or game launch.
+- Recover a journaled interrupted runtime installation before launching Data Center from the desktop app.
+
 ### Release distribution
 
 - Publish stable GitHub Releases automatically after successful main-branch
@@ -16,6 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Open Workshop discovery from the sidebar and prioritize search, installation,
+  and the return to My Mods.
+- Link runtime-related launch errors to setup and verify the selected game's
+  installed runtime files locally.
+
+- Give Mods, Plugins and Libraries one searchable list, status filtering and
+  direct access to the appropriate catalog when empty.
+
+- Show actionable game-start errors in the window, distinguish starting without
+  mods, identify the Assembly Fixer installation button accurately, and ask
+  before stopping a game started outside the manager.
 - Migrated the quality/build matrix to Jenkins, then restored GitHub Actions
   for builds and stable releases while Jenkins is inactive. Coverage uploads
   and notifications still require replacement jobs.
@@ -31,6 +66,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added verified managed-runtime launch gating and a reviewable external
   gregCore/Companion/loader integration patch; live runtime verification remains
   a deployment prerequisite.
+- Added optional loader integrity verification to the managed-runtime descriptor,
+  verified runtime-bundle download and a shared bundle-validation CLI. Runtime
+  installation and updates are not yet available.
+- Added a localized runtime setup preview in Settings. Installation stays
+  disabled until the runtime passes the required security and game tests.
 
 - Replaced Steam, gregAPI and MelonLoader status dots with uniformly sized,
   monochrome service logos, including the upstream MelonWiki logo. Icons show
@@ -41,6 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   integration configuration; documented active consumers and full-sync gaps.
 
 ### Added
+
+- Select multiple Workshop entries across result pages, review the selection,
+  and install it with results for each item.
+
+- Import local ZIP packages alongside files and folders. The library shows
+  imported packages as a single entry.
+
+- Manually add files and custom folders from existing libraries to managed
+  Mods, Plugins and Libraries without replacing existing content.
 
 - "Browse Plugins" modal and "Install Plugins" button in the "My Plugins" view: "Browse Plugins" lets users select and install official MelonLoader plugins (`Il2CppAssemblyFixerPlugin.dll`, `gregPlugin.Companion.dll`, `gregPlugin.ExplorerBridge.dll`, `gregPlugin.SteamModfix.dll`), while "Install Plugins" automatically downloads and installs the latest release of the IL2CPP Assembly Fixer directly from Datacentermods (`git.datacentermods.com`) with automatic fallback to GitHub releases.
 - Two-tier Steam Workshop metadata and preview image resolver (`greg-steam::web_api` + `WorkshopService::item_details` / `fetch_item_metadata_and_preview`): queries local Steamworks IPC first and falls back to the Steam Web API (`IPublishedFileService/GetDetails/v1/` + `ISteamRemoteStorage/GetPublishedFileDetails/v1/` + `ISteamUser/GetPlayerSummaries/v0002/`) when an optional Steam Web API key is configured, with asynchronous preview image downloading and full `BrowsePage` UI integration (including direct lookup by Workshop Item ID such as `3741628037`).
@@ -57,6 +106,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Coverage Reporter bei jedem Push/PR (Job `coverage` in `rust.yml`); benötigt das Geheimnis `CODACY_PROJECT_TOKEN`.
 ### Fixed
 
+- Prevent a crash when logging the warning that blocks installation while
+  the game is running, and show the warning on the Workshop page.
 - FULL-RUST configuration alignment: devcontainer moved from the .NET/Avalonia
   SDK image to a Rust (rustup + Slint) image with the Rust VS Code extension;
   release-changelog version promotion now bumps the workspace `Cargo.toml` (the
